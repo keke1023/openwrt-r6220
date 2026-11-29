@@ -1852,3 +1852,75 @@ if echo "${TARGET_CONFIG:-}" | grep -qE '^friendlyarm_nanopi-r2s\.config$'; then
 else
   echo "==> [29] 非 R2S 机型（TARGET_CONFIG='${TARGET_CONFIG:-}'），跳过 offload 调优"
 fi
+
+# ===========================================================================
+# 30) luci-app-autoreboot：修好「配了定时重启，到点不动」的隐性失效
+#     背景（22.03/23.05 通用，非本机型特有）：
+#       luci-app-autoreboot 不带任何 LUCI_DEPENDS，功能完全自包含 ——
+#       root/etc/init.d/autoreboot 用 procd + crontab 写 /etc/crontabs/root。
+#       但 busybox 提供的 /etc/init.d/cron 开头就是：
+#           [ -z "$(ls /etc/crontabs/)" ] && return 1
+#       而 base-files 并不预置 /etc/crontabs/root（busybox 只 INSTALL_DIR 建空目录）：
+#         → 空目录 → crond 根本不启动 → autoreboot 后来写进去的规则没人读 → 永不重启。
+#       这个故障是「静默」的：UI 上保存成功、/etc/config/autoreboot 也对、crontab -l 也有内容，
+#       就是不会重启。只有 ps | grep crond 为空才看得出。
+#     做法（构建期落文件 + 首启 uci-defaults 兜底，不改任何上游脚本）：
+#       ① files/etc/crontabs/root：放一行格式说明当占位，让 ls 非空，crond 能启动
+#       ② files/etc/uci-defaults/99-autoreboot-cron：确认目录非空 + enable + restart
+#       判定条件用 .config：只有真正选了 luci-app-autoreboot 的机型才注入，
+#       其余机型（含所有 18.06 分支，它们没有这个包）一字不动。
+# ===========================================================================
+if [ -f .config ] && grep -q '^CONFIG_PACKAGE_luci-app-autoreboot=y' .config; then
+  echo "==> [30] luci-app-autoreboot：注入 crontabs 占位 + cron 首启启用"
+  mkdir -p files/etc/crontabs files/etc/uci-defaults
+
+  cat > files/etc/crontabs/root <<'CRONEOF'
+# min   hour   day   month   weekday   command
+# 本文件由 luci-app-autoreboot 维护（/etc/init.d/autoreboot 会整份重写）。
+# 保留这一行占位是刻意的：busybox 的 /etc/init.d/cron 在 /etc/crontabs/ 为空时
+# 直接 return 1 不启动 crond，导致 autoreboot 写入的定时任务永远不生效。
+# 手动改这里的内容会在下次在 Luci 里保存 autoreboot 时被覆盖。
+CRONEOF
+
+  cat > files/etc/uci-defaults/99-autoreboot-cron <<'UCIEOF'
+#!/bin/sh
+# 首启兜底：确保 /etc/crontabs 非空（否则 busybox cron 不启动）并让 cron 开机自启。
+# luci-app-autoreboot 依赖 crontab 实现定时重启，缺了这一步就是「配好不生效」。
+
+mkdir -p /etc/crontabs
+
+if [ ! -s /etc/crontabs/root ]; then
+	printf '# min   hour   day   month   weekday   command\n' > /etc/crontabs/root
+fi
+
+if [ -x /etc/init.d/cron ]; then
+	/etc/init.d/cron enable
+	/etc/init.d/cron restart
+fi
+
+exit 0
+UCIEOF
+
+  chmod 755 files/etc/uci-defaults/99-autoreboot-cron
+  chmod 600 files/etc/crontabs/root
+
+  # 语法自检（uci-defaults 是 /bin/sh，Linux 侧 sh -n 足够）
+  if ! sh -n files/etc/uci-defaults/99-autoreboot-cron; then
+    echo "  !! 错误：99-autoreboot-cron 语法不通过"; exit 1
+  fi
+  # 关键实现自检：少任一条这一段就没有意义
+  for k in 'mkdir -p /etc/crontabs' '/etc/crontabs/root' '/etc/init.d/cron enable' '/etc/init.d/cron restart' 'exit 0'; do
+    if ! grep -qF "$k" files/etc/uci-defaults/99-autoreboot-cron; then
+      echo "  !! 错误：99-autoreboot-cron 缺少关键实现 '$k'"; exit 1
+    fi
+  done
+  # conf 目录非空（这是整段的目的，落盘后必须复核）
+  if [ ! -s files/etc/crontabs/root ]; then
+    echo "  !! 错误：files/etc/crontabs/root 为空，crond 仍不会启动"; exit 1
+  fi
+  echo "     占位文件：$(wc -l < files/etc/crontabs/root) 行 / $(wc -c < files/etc/crontabs/root) B"
+  echo "     首启脚本：$(wc -c < files/etc/uci-defaults/99-autoreboot-cron) B（已 enable + restart cron）"
+  echo "==> [30] autoreboot cron 修复注入完成"
+else
+  echo "==> [30] 未选 luci-app-autoreboot（TARGET_CONFIG='${TARGET_CONFIG:-}'），跳过 cron 修复"
+fi
