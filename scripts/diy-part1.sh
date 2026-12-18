@@ -30,6 +30,11 @@ TARGET_CONFIG="${TARGET_CONFIG:-}"
 # ---------------------------------------------------------------------------
 IS_K2P_1806=0
 IS_K2P_2305=0
+# 本分支是否为 18.06（闭源无线栈那条线）。给「*k2p* 但不叫 k2p.config」的其它 K2P 机型
+# （如 config/phicomm_k2p-32m.config）用：23.05 的 32m 机型也是开源 mt7615e，
+# 不能按 k2p.config 专属的两个标志落到闭源分支。
+IS_SRC_1806=0
+case "$SRC_BRANCH" in openwrt-18.06*|18.06-k*) IS_SRC_1806=1 ;; esac
 case "$TARGET_CONFIG" in
   k2p.config)
     case "$SRC_BRANCH" in
@@ -295,8 +300,11 @@ fi
 #     都在；顺带确认 DTS 的 mt76 节点还在（K2P 无线靠它挂 pcie0）。
 case "$TARGET_CONFIG" in
   *k2p*)
-    if [ "$IS_K2P_2305" = "1" ]; then
-      echo "==> K2P(23.05)：校验本分支自带的开源 mt76（mt7615e + mt7615-firmware）"
+    # 分支分叉而不是「只认 k2p.config」：config/phicomm_k2p-32m.config（23.05、32MB 闪存）
+    # 同样命中 *k2p*，它也是开源 mt7615e，不能去查 23.05 树上不存在的闭源 mt7615d
+    # （2026-12-18 run 50299254141：targets=k2p 模糊匹配带上 32m，就在这里挂了）。
+    if [ "$IS_SRC_1806" != "1" ]; then
+      echo "==> K2P(开源 mt76 分支)：校验本分支自带的开源无线栈（mt7615e + mt7615-firmware）"
       MT76_MK="package/kernel/mt76/Makefile"
       if [ ! -f "$MT76_MK" ]; then
         echo "!! 错误：$MT76_MK 不存在 —— 本分支没有 mt76，开源无线方案不成立"
