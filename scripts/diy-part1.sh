@@ -17,6 +17,28 @@ SRC_BRANCH="${SOURCE_BRANCH:-openwrt-23.05}"
 # 用于对 16MB 小闪存机型做 helloworld commit pin；未注入时按"大闪存"处理，走 master 最新。
 TARGET_CONFIG="${TARGET_CONFIG:-}"
 
+# ---------------------------------------------------------------------------
+# K2P 同名 config 的分支分叉（config-18.06/k2p.config vs config/k2p.config）：
+#   两者的 config 基名**都叫 k2p.config**，build.yml 的 prepare 按 SOURCE_BRANCH
+#   选目录（config-18.06 / config），但脚本里只能看到 TARGET_CONFIG 基名 →
+#   必须结合 SOURCE_BRANCH 才能判定是「哪台 K2P」：
+#     IS_K2P_1806=1 → 18.06-k5.4：闭源 kmod-mt7615d + luci-app-mtwifi，
+#                     helloworld pin a201839(187-2) + xray 前移 v1.8.24
+#     IS_K2P_2305=1 → 23.05   ：开源 mt7615e（mt76 2024-04-03），
+#                     helloworld pin 24a191ce(188-6，自带 xray v1.8.24)
+#   其它机型（a3004ns/wr1200js/zte_e8821/ezviz…）两个标志均为 0。
+# ---------------------------------------------------------------------------
+IS_K2P_1806=0
+IS_K2P_2305=0
+case "$TARGET_CONFIG" in
+  k2p.config)
+    case "$SRC_BRANCH" in
+      openwrt-18.06*|18.06-k*) IS_K2P_1806=1 ;;
+      *)                       IS_K2P_2305=1 ;;
+    esac
+    ;;
+esac
+
 # 分支隔离：仅「真正的老 18.06（openwrt-18.06，4.x 内核）」跳过 helloworld master 源；
 # openwrt-18.06-k5.4 是「18.06 包基础 + 5.4 新内核」，兼容 helloworld / ngrokc / frpc，放行。
 # 注：config-18.06/ 下现有 dw33d（128MB NAND，走 master 最新）与 a3004ns-dual
@@ -93,17 +115,44 @@ echo "==> helloworld 已就绪，luci-app-ssr-plus 来自：package/helloworld/l
 #    本来该走 master 最新 xray）一起 pin 到 a201839 + 旧 xray，属于误伤。
 SMALL_FLASH_PATTERNS="a3004ns-dual.config k2p.config ezviz_cs-w3-wd1200g.config wr1200js.config zte_e8821.config"
 PIN_COMMIT="a201839"
+# 23.05 分支的 K2P（同名 k2p.config）单独 pin 到 24a191ce（2024-09-13，ssr-plus 188-6
+# + xray-core v1.8.24）：
+#   - 与 18.06 那套 187-2 的区别：188-6 把 xray-core 的 Makefile 直接推到 v1.8.24
+#     （所以下面「xray 前移」对它是 no-op），且 gen_config/subscribe 的 flow 行和
+#     187-2 写法不同 → 兼容补丁段按 PINNED_COMMIT 选用不同的 sed 锚点；
+#   - 为什么不用 master 最新（190-3 + xray v26）：xray 一项 squashfs ≈7MiB，
+#     23.05 的 16MB 分区装不下（实测 K2P-32M 固件带 frpc 时已到 19.5MiB 内容）。
+# 23.05 分支里其它小闪存机型（wr1200js/ezviz 16m/zte_e8821/a3004ns-dual）都在
+# config-18.06/，不会走到这里；若将来往 config/ 加新小闪存机型，需自行决定 pin 点。
+if [ "$IS_K2P_2305" = "1" ]; then
+  PIN_COMMIT="24a191ce"
+fi
 
 if [ -n "$SMALL_FLASH_PATTERNS" ] && [ -n "$PIN_COMMIT" ]; then
   for pat in $SMALL_FLASH_PATTERNS; do
     case "$TARGET_CONFIG" in
       $pat)
-        echo "==> 小闪存机型（$TARGET_CONFIG）：pin helloworld 到 $PIN_COMMIT（luci 保持 reality 完整），xray 随后前移到 v1.8.24"
+        if [ "$IS_K2P_2305" = "1" ]; then
+          echo "==> 小闪存机型（$TARGET_CONFIG，23.05 分支）：pin helloworld 到 $PIN_COMMIT（ssr-plus 188-6 + xray-core v1.8.24）"
+        else
+          echo "==> 小闪存机型（$TARGET_CONFIG）：pin helloworld 到 $PIN_COMMIT（luci 保持 reality 完整），xray 随后前移到 v1.8.24"
+        fi
         if git -C package/helloworld checkout -q "$PIN_COMMIT"; then
           echo "==> 已切换到 $(git -C package/helloworld log -1 --format='%h %ad %s' --date=short)"
+          PINNED_COMMIT="$PIN_COMMIT"
         else
           echo "!! 错误：checkout $PIN_COMMIT 失败，固件将用 master 最新（体积可能超 16MB）"
           exit 1
+        fi
+        # 188-6（24a191ce）已自带 xray-core v1.8.24：这里做一次硬校验，防 pin 点被改坏后
+        # 悄悄退回 v1.8.4 或别的版本（体积/补丁集都按 1.8.24 对过）。
+        if [ "${PINNED_COMMIT}" = "24a191ce" ]; then
+          V188=$(grep -m1 '^PKG_VERSION:=' package/helloworld/xray-core/Makefile 2>/dev/null | cut -d'=' -f2)
+          if [ "$V188" != "1.8.24" ]; then
+            echo "!! 错误：24a191ce 的 xray-core 版本应为 1.8.24，实际 '${V188:-未知}'（补丁集/体积评估全按 1.8.24）"
+            exit 1
+          fi
+          echo "==> 24a191ce 自带 xray-core v1.8.24 + ssr-plus 188-6（无需前移）"
         fi
         PINNED=1
         break
@@ -236,26 +285,47 @@ if [ -f "$SSRP_MK" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# K2P：无线走闭源 mt7615d（mt_wifi）—— 先确认本分支自带该包（不满足就别继续，白烧一小时编译）
+# K2P：按分支校验无线驱动面（不满足就在 5 分钟内失败，别白烧一小时编译）
 # ---------------------------------------------------------------------------
-# 2026-11-04 变更：开源 mt76（2021-10-23.1）对 MT7615D DBDC 热重启有 bug
-#   （系统内 reboot 后 radio1 phy 消失 / radio0 HOSTAPD_START_FAILED，实机复现），
-#   换回上游默认闭源 kmod-mt7615d。diy-part2.sh [18] 段已默认停用。
-#   如需切回开源方案：CI 带 K2P_OPEN_MT76=1，并把下方校验换回 mt76 一套。
+#   18.06-k5.4（IS_K2P_1806）：闭源 kmod-mt7615d（mt_wifi 5.1.0.0）+ luci-app-mtwifi
+#     —— 2026-11-04 起 18.06 默认走闭源：开源 mt76（该分支是 2021-10-23.1）对 MT7615D
+#     DBDC 热重启有 bug（reboot 后 radio1 phy 消失），实机复现后换回。
+#   23.05（IS_K2P_2305）：**开源 mt7615e**（mt76 2024-04-03，上游 K2P 默认即如此）
+#     —— 校验 package/kernel/mt76 里 KernelPackage/mt7615e 与 Package/kmod-mt7615-firmware
+#     都在；顺带确认 DTS 的 mt76 节点还在（K2P 无线靠它挂 pcie0）。
 case "$TARGET_CONFIG" in
   *k2p*)
-    echo "==> K2P：校验本分支自带的闭源 mt7615d / luci-app-mtwifi"
-    MT15D_MK="package/kernel/mt-drivers/mt7615d/Makefile"
-    MTWIFI_MK="package/emortal/luci-app-mtwifi/Makefile"
-    if [ ! -f "$MT15D_MK" ]; then
-      echo "!! 错误：$MT15D_MK 不存在 —— 本分支没有闭源 mt7615d（mt-drivers）"
-      exit 1
+    if [ "$IS_K2P_2305" = "1" ]; then
+      echo "==> K2P(23.05)：校验本分支自带的开源 mt76（mt7615e + mt7615-firmware）"
+      MT76_MK="package/kernel/mt76/Makefile"
+      if [ ! -f "$MT76_MK" ]; then
+        echo "!! 错误：$MT76_MK 不存在 —— 本分支没有 mt76，开源无线方案不成立"
+        exit 1
+      fi
+      if ! grep -q '^define KernelPackage/mt7615e$' "$MT76_MK"; then
+        echo "!! 错误：$MT76_MK 里没有 define KernelPackage/mt7615e"
+        exit 1
+      fi
+      if ! grep -q '^define KernelPackage/mt7615-firmware$' "$MT76_MK"; then
+        echo "!! 错误：$MT76_MK 里没有 define KernelPackage/mt7615-firmware（mt7615e 的固件/依赖都会断）"
+        exit 1
+      fi
+      echo "    OK：mt7615e / mt7615-firmware 齐备，mt76 版本 $(grep -m1 '^PKG_SOURCE_DATE:=' "$MT76_MK" | cut -d= -f2)"
+      echo "    mt76 内部包（由 DEPENDS 自动带入）：$(grep -E '^define KernelPackage/(mt7615-common|mt76-connac|mt76-core)$' "$MT76_MK" | sed 's/^define KernelPackage\///;s/\$$//' | tr '\n' ' ')"
+    else
+      echo "==> K2P：校验本分支自带的闭源 mt7615d / luci-app-mtwifi"
+      MT15D_MK="package/kernel/mt-drivers/mt7615d/Makefile"
+      MTWIFI_MK="package/emortal/luci-app-mtwifi/Makefile"
+      if [ ! -f "$MT15D_MK" ]; then
+        echo "!! 错误：$MT15D_MK 不存在 —— 本分支没有闭源 mt7615d（mt-drivers）"
+        exit 1
+      fi
+      if [ ! -f "$MTWIFI_MK" ]; then
+        echo "!! 错误：$MTWIFI_MK 不存在 —— 闭源驱动只能用 luci-app-mtwifi 配网"
+        exit 1
+      fi
+      echo "    OK：mt7615d 版本 $(grep -m1 '^PKG_VERSION:=' "$MT15D_MK" | cut -d= -f2)，mtwifi 前端齐备"
     fi
-    if [ ! -f "$MTWIFI_MK" ]; then
-      echo "!! 错误：$MTWIFI_MK 不存在 —— 闭源驱动只能用 luci-app-mtwifi 配网"
-      exit 1
-    fi
-    echo "    OK：mt7615d 版本 $(grep -m1 '^PKG_VERSION:=' "$MT15D_MK" | cut -d= -f2)，mtwifi 前端齐备"
     ;;
   *wr1200js*)
     # WR1200JS：上游 DEVICE_PACKAGES 就是 kmod-mt7603 + kmod-mt76x2（开源），
@@ -325,14 +395,15 @@ if [ -z "$XRAY_VER" ]; then
 fi
 
 # ---------------------------------------------------------------------------
-# 187-2 + xray v1.8.24 专项修复：三处「导入一份订阅，整条代理全挂」的隐患
+# 老版 luci-app-ssr-plus + xray v1.8.24 专项修复：三处「导入一份订阅，整条代理全挂」的隐患
 #
-# 187-2（a201839）是完整支持 vless+reality+vision 的最老版本，但它不认两个
-# 2024 年后才在订阅里普及的写法。这两处失败方式特别恶劣：不是单个节点失效，
-# 而是 xray 解析 config.json 直接报错退出 → ssr-plus 拉起失败 → 所有节点全不可用。
+# 适用组合（都 PINNED，都是 xray v1.8.24 + 老 ssr-plus）：
+#   187-2（a201839，18.06 分支小闪存机型）
+#   188-6（24a191ce，23.05 分支的 k2p）—— 两版失败机理完全相同，但 flow 相关**行的写法不同**，
+#       所以下面 B-1/B-2 按实际行内容自动选锚点（A 的两处两版完全同形）。
 #
 #  [A] transport=raw —— 新版 xray 把 tcp 传输改名为 raw，v2rayN 与机场订阅随之
-#      开始下发 type=raw。187-2 只认 tcp，原样写进 config 就是 network="raw"，
+#      开始下发 type=raw。老 luci 只认 tcp，原样写进 config 就是 network="raw"，
 #      而 v1.8.24 的传输枚举里没有 raw（raw 是 v24.9+ 才引入的），
 #      报 `unknown transport protocol: raw`。
 #      → 订阅解析处归一（顺带让 tcp_guise/headerType 分支能正确命中，否则
@@ -346,7 +417,7 @@ fi
 #      从订阅链接进来。
 #      → 订阅入库前剔除，gen_config.lua 出口再剔一次。
 #
-# 为什么限定 PINNED（=16MB 小闪存=187-2+xray v1.8.24）才打：master 线
+# 为什么限定 PINNED（=16MB 小闪存=老 luci + xray v1.8.24）才打：master 线
 #   （190-3 + xray v26）里 raw 是合法传输名，把 raw 改回 tcp 等于主动降级新特性，
 #   反而有害。本补丁只服务「老 luci 撞上新订阅」这个组合。
 # ---------------------------------------------------------------------------
@@ -354,7 +425,7 @@ if [ -n "${PINNED:-}" ]; then
   SSRP_DIR="package/helloworld/luci-app-ssr-plus/root/usr/share/shadowsocksr"
   GEN_CFG="$SSRP_DIR/gen_config.lua"
   SUB_LUA="$SSRP_DIR/subscribe.lua"
-  echo "==> 187-2 订阅兼容补丁：transport raw→tcp / 剔除 flow=none"
+  echo "==> 老版 ssr-plus（${PINNED_COMMIT:-a201839}）订阅兼容补丁：transport raw→tcp / 剔除 flow=none"
   MISSING=0
   for f in "$GEN_CFG" "$SUB_LUA"; do
     [ -f "$f" ] || { echo "!! 错误：未找到 $f，补丁无处落地"; MISSING=1; }
@@ -369,13 +440,26 @@ if [ -n "${PINNED:-}" ]; then
   grep -q 'server.transport == "raw" then server.transport = "tcp"' "$GEN_CFG" || \
     sed -i '/^local server = ucursor:get_all("shadowsocksr", server_section)/a if server.transport == "raw" then server.transport = "tcp" end' "$GEN_CFG"
 
-  # [B-1] 订阅里 flow=none / 空串 不入库
-  grep -q 'params.flow ~= "none"' "$SUB_LUA" || \
-    sed -i 's|result.tls_flow = (params.security == "tls" or params.security == "reality") and params.flow or nil|result.tls_flow = ((params.security == "tls" or params.security == "reality") and params.flow ~= "none" and params.flow ~= "") and params.flow or nil|' "$SUB_LUA"
+  # [B-1] 订阅里 flow=none / 空串 不入库（两种写法：187-2 读 params.security，
+  #       188-6 读已判好的 result.tls/xtls/reality）
+  if ! grep -q 'params.flow ~= "none"' "$SUB_LUA"; then
+    if grep -q 'result.tls_flow = (result.tls == "1"' "$SUB_LUA"; then
+      sed -i 's|result.tls_flow = (result.tls == "1" or result.xtls == "1" or result.reality == "1") and params.flow or nil|result.tls_flow = (result.tls == "1" or result.xtls == "1" or result.reality == "1") and params.flow ~= "none" and params.flow ~= "" and params.flow or nil|' "$SUB_LUA"
+    else
+      sed -i 's|result.tls_flow = (params.security == "tls" or params.security == "reality") and params.flow or nil|result.tls_flow = ((params.security == "tls" or params.security == "reality") and params.flow ~= "none" and params.flow ~= "") and params.flow or nil|' "$SUB_LUA"
+    fi
+  fi
 
-  # [B-2] gen_config 出口再剔一次
-  grep -q 'server.tls_flow ~= "none"' "$GEN_CFG" || \
-    sed -i 's|flow = ((server\.tls == .1.) or (server\.reality == .1.)) and server\.tls_flow or nil|flow = (((server.tls == "1") or (server.reality == "1")) and server.tls_flow ~= "none" and server.tls_flow ~= "") and server.tls_flow or nil|' "$GEN_CFG"
+  # [B-2] gen_config 出口再剔一次（187-2 只有 tls/reality 两项，188-6 多一个 xtls）
+  if ! grep -q 'server.tls_flow ~= "none"' "$GEN_CFG"; then
+    if grep -q "flow = ((server.xtls == '1') or (server.tls == '1') or (server.reality == '1')) and server.tls_flow or nil" "$GEN_CFG"; then
+      sed -i "s|flow = ((server.xtls == '1') or (server.tls == '1') or (server.reality == '1')) and server.tls_flow or nil|flow = (((server.xtls == '1') or (server.tls == '1') or (server.reality == '1')) and server.tls_flow ~= \"none\" and server.tls_flow ~= \"\") and server.tls_flow or nil|" "$GEN_CFG"
+    elif grep -q "flow = ((server.tls == '1') or (server.reality == '1')) and server.tls_flow or nil" "$GEN_CFG"; then
+      sed -i "s|flow = ((server.tls == '1') or (server.reality == '1')) and server.tls_flow or nil|flow = (((server.tls == '1') or (server.reality == '1')) and server.tls_flow ~= \"none\" and server.tls_flow ~= \"\") and server.tls_flow or nil|" "$GEN_CFG"
+    else
+      sed -i 's|flow = ((server\.tls == .1.) or (server\.reality == .1.)) and server\.tls_flow or nil|flow = (((server.tls == "1") or (server.reality == "1")) and server.tls_flow ~= "none" and server.tls_flow ~= "") and server.tls_flow or nil|' "$GEN_CFG"
+    fi
+  fi
 
   # 回读校验：sed 静默不匹配是这套流程最大的坑（照常 exit 0，却编出一版没补丁的固件）
   PATCH_FAIL=0

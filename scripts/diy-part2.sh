@@ -2,6 +2,25 @@
 # DIY-P2: 在 make defconfig 之后、make 之前运行（当前位于 openwrt 源码根目录）
 # 作用：修改固件默认行为（管理地址、主机名、时区等）。
 
+# ---------------------------------------------------------------------------
+# K2P 同名 config 的分支分叉（与 diy-part1.sh 完全相同的判定，见该文件说明）：
+#   config-18.06/k2p.config → IS_K2P_1806=1（闭源 mt7615d + luci-app-mtwifi）
+#   config/k2p.config       → IS_K2P_2305=1（开源 mt7615e + fw4 + iptables-legacy）
+# build.yml 的 DIY-P2 / diy-strip / 校验步骤都注入了 SOURCE_BRANCH；
+# 本地手工跑本脚本时务必 `SOURCE_BRANCH=openwrt-23.05 TARGET_CONFIG=k2p.config bash …`。
+# ---------------------------------------------------------------------------
+SRC_BRANCH="${SOURCE_BRANCH:-openwrt-23.05}"
+IS_K2P_1806=0
+IS_K2P_2305=0
+case "${TARGET_CONFIG:-}" in
+  k2p.config)
+    case "$SRC_BRANCH" in
+      openwrt-18.06*|18.06-k*) IS_K2P_1806=1 ;;
+      *)                       IS_K2P_2305=1 ;;
+    esac
+    ;;
+esac
+
 # 1) 修改默认管理地址为 192.168.6.1（替换 OpenWrt 默认的 192.168.1.1）
 echo "==> 设置默认管理地址为 192.168.6.1"
 sed -i 's/192.168.1.1/192.168.6.1/g' package/base-files/files/bin/config_generate
@@ -787,10 +806,15 @@ UCIEOF
   chmod +x files/etc/uci-defaults/99-enable-zramswap
   cat > files/etc/uci-defaults/99-xray-memopt <<'UCIEOF'
 #!/bin/sh
-# xray 内存保险：在 ssr-plus init 顶部注入 Go 运行时环境变量（幂等）
-if [ -f /etc/init.d/ssr-plus ] && ! grep -q GOMEMLIMIT /etc/init.d/ssr-plus; then
-  sed -i '1a export GOGC=75 GOMEMLIMIT=32MiB' /etc/init.d/ssr-plus
-fi
+# xray 内存保险：在 ssr-plus 的 init 脚本顶部注入 Go 运行时环境变量（幂等）
+# ❗ 脚本名是 /etc/init.d/shadowsocksr（ssr-plus 包内 root/etc/init.d/shadowsocksr），
+#   早期版本误写成 /etc/init.d/ssr-plus，导致这段一直没生效（2026-12-18 修正）；
+#   两个候选都处理，兼容其它 helloworld 版本改名。
+for f in /etc/init.d/shadowsocksr /etc/init.d/ssr-plus; do
+  [ -f "$f" ] || continue
+  grep -q GOMEMLIMIT "$f" && continue
+  sed -i '1a export GOGC=75 GOMEMLIMIT=32MiB' "$f"
+done
 exit 0
 UCIEOF
   chmod +x files/etc/uci-defaults/99-xray-memopt
@@ -868,10 +892,13 @@ fi
 if echo "${TARGET_CONFIG:-}" | grep -qE '^(k2p|wr1200js)\.config$'; then
   echo "==> [16d] ${TARGET_CONFIG%%.config}：注入 BBR sysctl"
   mkdir -p files/etc/sysctl.d files/etc/uci-defaults
-  if echo "${TARGET_CONFIG:-}" | grep -qE '^k2p\.config$'; then
+  if [ "$IS_K2P_1806" = "1" ]; then
+    # 18.06-k5.4：闭源 mt7615d 的 KCONFIG 强制 NET_SCH_FQ 内建，fq qdisc 一定在 → 一起开
     BBR_LINES="net.core.default_qdisc=fq\nnet.ipv4.tcp_congestion_control=bbr"
     BBR_TAG="fq + bbr"
   else
+    # 23.05 开源 mt76 / wr1200js：不保证内核编了 fq qdisc，只写 bbr（BBR 自带 pacing，
+    # 4.13+ 不依赖 fq；写 default_qdisc=fq 会在缺 fq 时开机 sysctl 失败、qdisc 回落默认）
     BBR_LINES="net.ipv4.tcp_congestion_control=bbr"
     BBR_TAG="bbr only (qdisc stays default)"
   fi
@@ -912,8 +939,14 @@ fi
 #        sysupgrade 保留旧 /etc/config 时也能补齐（脚本执行后自动删除）
 #     b) 直接补丁 firewall 包的默认 firewall.config —— 首次刷入即带好选项，
 #        不依赖 uci-defaults 的执行时机
+#   23.05 的 K2P（IS_K2P_2305）不走这条线：23.05 的 ramips 内核树里没有
+#   ralink/mtk_offload.c（只有 gsw/mtk_eth_soc，无 PPE flowtable offload 钩子），
+#   硬写 flow_offloading_hw 会让 nft flowtable 的 offload 标志初始化失败 → fw4 整体
+#   起不来。改走下方 elif 分支：只开软件 flow offloading（nf_flow_table + nft flowtable），
+#   经 uci-defaults 写 firewall4 的 @defaults[0].flow_offloading=1（不碰 fw3 的
+#   firewall.config —— 23.05 那棵树里该文件属于 firewall3 包，不是实际生效的配置）。
 # ---------------------------------------------------------------------------
-if echo "${TARGET_CONFIG:-}" | grep -qiE 'a3004ns|k2p|wr1200js'; then
+if { echo "${TARGET_CONFIG:-}" | grep -qiE 'a3004ns|wr1200js'; } || [ "$IS_K2P_1806" = "1" ]; then
   echo "==> [17] 注入硬件 offload（$TARGET_CONFIG）：fw3 flow_offloading_hw=1"
 
   FW_CONF="package/network/config/firewall/files/firewall.config"
@@ -968,6 +1001,35 @@ exit 0
 UCIEOF
   chmod +x files/etc/uci-defaults/99-a3004ns-hw-offload
   echo "  已注入 /etc/uci-defaults/99-a3004ns-hw-offload（首次启动写入 uci 并 commit）"
+elif [ "$IS_K2P_2305" = "1" ]; then
+  # ---------------------------------------------------------------------------
+  # 23.05 的 K2P：fw4 + 软件 flow offloading（nft flowtable，不带 offload 标志）
+  #   - 内核侧由 23.05 默认的 kmod-nft-offload（firewall4 DEPENDS）保证：
+  #       CONFIG_NF_FLOW_TABLE + CONFIG_NF_FLOW_TABLE_INET + CONFIG_NFT_FLOW_OFFLOAD
+  #     （nf_flow_table 模块随 firewall4 必然存在，故本脚本不做模块探测）
+  #   - 只写 flow_offloading=1，**不写** flow_offloading_hw：
+  #     23.05 ramips 没有 PPE offload 钩子，offload 标志会让 nft 规则加载失败。
+  #   - 落 uci-defaults（首启执行一次后自动删除）；sysupgrade 保留 /etc/config 时
+  #     若用户没关 flow_offloading，本脚本因值已为 1 而幂等。
+  # ---------------------------------------------------------------------------
+  echo "==> [17] 23.05 K2P：注入 fw4 软件 flow offloading（不启用硬件 offload）"
+  mkdir -p files/etc/uci-defaults
+  cat > files/etc/uci-defaults/99-k2p-flowoffload <<'UCIEOF'
+#!/bin/sh
+# K2P（openwrt-23.05 / firewall4）首次启动：启用软件 flow offloading
+# 由 r6220 云编译 diy-part2.sh 第 17 段注入，执行一次后由 OpenWrt 自动删除。
+# 只开软件 flowtable（nf_flow_table + nft flowtable）。**不要**加
+# flow_offloading_hw：23.05 的 ramips 内核没有 ralink PPE offload 钩子，
+# offload 标志会让 nft 的 flowtable 规则加载失败，导致防火墙整体起不来。
+uci -q get firewall.@defaults[0] >/dev/null 2>&1 || exit 0
+uci -q set firewall.@defaults[0].flow_offloading='1'
+uci -q delete firewall.@defaults[0].flow_offloading_hw 2>/dev/null
+uci -q commit firewall
+logger -t flowoffload "已启用 fw4 软件 flow offloading（不启用 hw offload）"
+exit 0
+UCIEOF
+  chmod +x files/etc/uci-defaults/99-k2p-flowoffload
+  echo "  已注入 /etc/uci-defaults/99-k2p-flowoffload（首启写入 firewall.@defaults[0].flow_offloading=1）"
 else
   echo "==> [17] 非 16MB 有线/开源自带无线机型（TARGET_CONFIG='${TARGET_CONFIG:-}'），跳过硬件 offload 注入"
 fi
@@ -997,13 +1059,65 @@ fi
 #   「默认 y」的身份参与 kconfig 求解；config 里的 =n 在 defconfig 阶段会被翻回，
 #   只有改掉源头（这一行）才彻底。
 # ---------------------------------------------------------------------------
+# ---------------------------------------------------------------------------
 # ⚠️ 2026-11-04 实机结论：开源 mt76（2021-10-23.1 树）对 MT7615D 单芯片 DBDC 的
 #   热重启处理有 bug —— 首启无线正常，系统内 reboot 后 radio1 的 phy 消失、
 #   radio0 hostapd 起超时（HOSTAPD_START_FAILED），只能断电冷启动恢复。
 #   故本段【默认停用】，K2P 回到上游闭源 kmod-mt7615d（mt_wifi 5.1.0.0，
 #   热重启处理成熟）。需要切回开源方案时：CI 触发时带 K2P_OPEN_MT76=1。
+#
+# 23.05 分支（IS_K2P_2305）：上游 K2P 本来就是开源 mt7615e（mt76 2024-04-03，
+#   DEVICE_PACKAGES := kmod-mt7615-firmware -uboot-envtools），不需要换驱动；这里
+#   只补 **`-wpad-openssl`**：
+#     mt7621 subtarget 的 target.mk 有 DEFAULT_PACKAGES += wpad-openssl，
+#     那是「默认 y」身份，config 里写 wpad-openssl=n 会被 defconfig 翻回，
+#     与 config 选的 wpad-basic-openssl 撞同一个 PROVIDES（wpad）→ 打包期冲突。
+#     OpenWrt 的 include/target.mk 会把 DEVICE_PACKAGES 里的 `-pkg` 从默认列表
+#     filter-out，所以给设备块补一个 -wpad-openssl 才是源头解法。
 # ---------------------------------------------------------------------------
-if [ "${K2P_OPEN_MT76:-0}" = "1" ] && echo "${TARGET_CONFIG:-}" | grep -qiE 'k2p'; then
+if [ "$IS_K2P_2305" = "1" ]; then
+  echo "==> [18] K2P(23.05)：DEVICE_PACKAGES 补 -wpad-openssl（把默认 wpad-openssl 换成 wpad-basic-openssl）"
+  MK="target/linux/ramips/image/mt7621.mk"
+  if [ ! -f "$MK" ]; then
+    echo "  !! 错误：找不到 $MK"
+    exit 1
+  fi
+  python3 - "$MK" <<'PYEOF'
+import re, sys
+p = sys.argv[1]
+s = open(p, encoding="utf-8").read()
+key = "define Device/phicomm_k2p\n"
+i = s.find(key)
+if i < 0:
+    print("  !! 错误：%s 里找不到 %s（23.05 应有该设备块）" % (p, key.strip())); sys.exit(1)
+j = s.find("\nendef", i)
+if j < 0:
+    print("  !! 错误：phicomm_k2p 块未闭合（缺 endef）"); sys.exit(1)
+block = s[i:j]
+# 上游必须是开源 firmware 写法；不是就终止（说明分支结构变了，不能盲改）
+if "kmod-mt7615-firmware" not in block:
+    print("  !! 错误：23.05 的 phicomm_k2p 设备块里没有 kmod-mt7615-firmware —— 分支结构变了"); sys.exit(1)
+m = re.search(r"^(\s*DEVICE_PACKAGES\s*:?=.*)$", block, re.M)
+if not m:
+    print("  !! 错误：phicomm_k2p 块内找不到 DEVICE_PACKAGES 行"); sys.exit(1)
+line = m.group(1)
+if "-wpad-openssl" in line.split():
+    print("  已含 -wpad-openssl，跳过（幂等）：%s" % line.strip())
+else:
+    newline = line.rstrip() + " -wpad-openssl"
+    block2 = block[:m.start(1)] + newline + block[m.end(1):]
+    s = s[:i] + block2 + s[j:]
+    # 自检：define/endef 数量不变（不能把 mk 语法改坏）
+    d1, e1 = len(re.findall(r"^define ", s, re.M)), len(re.findall(r"^endef", s, re.M))
+    if d1 != e1:
+        print("  !! 错误：define/endef 数量不平衡 %s/%s，放弃写入" % (d1, e1)); sys.exit(1)
+    open(p, "w", encoding="utf-8").write(s)
+    print("  patched %s: %s -> %s" % (p, line.strip(), newline.strip()))
+PYEOF
+  [ $? -ne 0 ] && { echo "  !! 错误：23.05 K2P 的 DEVICE_PACKAGES 补丁失败"; exit 1; }
+  echo "  当前 K2P 定义："
+  grep -n -A 8 "define Device/phicomm_k2p$" "$MK" | sed 's/^/     /'
+elif [ "${K2P_OPEN_MT76:-0}" = "1" ] && [ "$IS_K2P_1806" = "1" ]; then
   echo "==> [18] K2P：DEVICE_PACKAGES 换成开源 mt76（kmod-mt7615e + firmware）"
   MK="target/linux/ramips/image/mt7621.mk"
   if [ ! -f "$MK" ]; then
@@ -1060,8 +1174,45 @@ if echo "${TARGET_CONFIG:-}" | grep -qE '^k2p\.config$'; then
     fi
   done
 
-  cp ../scripts/mt7621_phicomm_k2p_noperm.dts "$K2P_DTS"
-  echo "  已覆盖 $K2P_DTS（删除 permanent_config，firmware reg = <0x50000 0xfb0000>）"
+  if [ "$IS_K2P_2305" = "1" ]; then
+    # 23.05 的 K2P DTS 是 **DSA 形态**（&gmac0 / &gmac1 / &mdio ethphy4 / &switch0 ports /
+    # wifi@0,0 nvmem-cells），仓库里的 scripts/mt7621_phicomm_k2p_noperm.dts 是 18.06 的
+    # **swconfig 形态**，整文件覆盖会让 23.05 的网口/交换机全废 —— 只能在原文件里改分区表。
+    python3 - "$K2P_DTS" <<'PYEOF'
+import re, sys
+p = sys.argv[1]
+s = open(p, encoding="utf-8").read()
+if "reg = <0x50000 0xfb0000>" in s and "permanent_config" not in s:
+    print("  DTS 已是 noperm 布局，跳过（幂等）")
+    sys.exit(0)
+pat = re.compile(
+    r'\n\t+partition@50000 \{\n\t+label = "permanent_config";\n\t+reg = <0x50000 0x50000>;\n\t+read-only;\n\t+\};\n\n'
+    r'\t+partition@a0000 \{\n\t+compatible = "denx,uimage";\n\t+label = "firmware";\n\t+reg = <0xa0000 0xf60000>;\n\t+\};')
+new = ('\n\t\t\tpartition@50000 {\n'
+       '\t\t\t\tcompatible = "denx,uimage";\n'
+       '\t\t\t\tlabel = "firmware";\n'
+       '\t\t\t\treg = <0x50000 0xfb0000>;\n'
+       '\t\t\t};')
+s2, n = pat.subn(new, s, count=1)
+if n != 1:
+    print("  !! 错误：23.05 DTS 的分区片段与预期不符（匹配 %d 处），请人工核对" % n)
+    sys.exit(1)
+if "permanent_config" in s2 or "reg = <0x50000 0xfb0000>" not in s2:
+    print("  !! 错误：改写后 DTS 自检失败（permanent_config 残留或 firmware 分区未生效）")
+    sys.exit(1)
+# 顺带确认 DSA 锚点仍在（防整文件被换错）
+for must in ("&gmac0 {", "&gmac1 {", "&switch0 {", "mediatek,mt76"):
+    if must not in s2:
+        print("  !! 错误：改写后 DTS 缺少 DSA/mt76 锚点 %r" % must)
+        sys.exit(1)
+open(p, "w", encoding="utf-8").write(s2)
+print("  patched %s: permanent_config 删除，firmware -> reg <0x50000 0xfb0000>（DSA/mt76 原样保留）" % p)
+PYEOF
+    [ $? -ne 0 ] && { echo "  !! 错误：23.05 K2P 的 DTS 分区改写失败"; exit 1; }
+  else
+    cp ../scripts/mt7621_phicomm_k2p_noperm.dts "$K2P_DTS"
+    echo "  已覆盖 $K2P_DTS（删除 permanent_config，firmware reg = <0x50000 0xfb0000>）"
+  fi
 
   python3 - "$K2P_MK" <<'PYEOF'
 import re, sys
@@ -1378,9 +1529,12 @@ fi
 #   等价于 mt7615_up()：ifconfig up + brctl addif br-lan。
 #   SSID/加密等持久化由 dat profile（/etc/wireless/mt7615/*.dat）+ mtknvram 承担，
 #   不受本脚本影响；用户手动 down 掉的无线在本次运行内不会被重新拉起。
-#   其它机型不受影响（files/ 注入仅在本 TARGET_CONFIG=k2p.config 的独立构建里生效）。
-if echo "${TARGET_CONFIG:-}" | grep -qE '^k2p\.config$'; then
-  echo "==> [24] K2P：注入闭源 mt_wifi 开机自动拉起 init 脚本"
+#   其它机型不受影响（files/ 注入仅在本 TARGET_CONFIG=k2p.config 且 18.06 分支的构建里生效）。
+#   ❗ 23.05 分支（IS_K2P_2305）走开源 mt7615e + mac80211/netifd：无线由 netifd 按
+#     /etc/config/wireless 自动拉起，**不需要**也没有这套 ra0/rai0/acli0 私有接口，
+#     绝不能注入 mtwifi-up（brctl addif 不存在的接口只是空转，但会误导排查）。
+if [ "$IS_K2P_1806" = "1" ]; then
+  echo "==> [24] K2P(18.06)：注入闭源 mt_wifi 开机自动拉起 init 脚本"
   INIT_DIR="files/etc/init.d"
   mkdir -p "$INIT_DIR"
   cat > "$INIT_DIR/mtwifi-up" <<'MTWIFI_EOF'
@@ -1418,8 +1572,54 @@ MTWIFI_EOF
   echo "    已写入 files/etc/init.d/mtwifi-up："
   sed 's/^/       /' "$INIT_DIR/mtwifi-up"
   echo "==> [24] K2P mtwifi-up 注入完成"
+elif [ "$IS_K2P_2305" = "1" ]; then
+  # ---------------------------------------------------------------------------
+  # [24b] 23.05 K2P（开源 mt7615e）：关机前先 rmmod mt7615e —— MT7615D DBDC 热重启兜底
+  #   背景：openwrt/mt76#316 —— MT7615D 单芯片 DBDC 在部分板子上「系统内 reboot」
+  #   后第二个 radio 的 phy 不再出现 / firmware init 失败（冷断电才恢复）。2024-10
+  #   还有 23.05.4 的 TOTOLINK A7000R 复现记录；社区验证的缓解法（issue 里 22.03/23.05
+  #   均有人回报有效）就是加一个 init 脚本：
+  #       STOP=52 ; stop() { rmmod mt7615e ; }
+  #   关机时 procd 停服务会调 stop() → 先卸驱动，下次开机就是干净的首次加载。
+  #   代价：仅在「关机/重启」那一秒卸载无线驱动（正常发重启命令前无线照常工作）。
+  #   若不生效（个别板子仍丢 radio），断电冷启动可恢复，不影响 sysupgrade 回滚。
+  #   注：这不是「重启后接口 down」问题（那是闭源 mt_wifi 链的 [24]），
+  #   开源 mt76 的接口由 netifd 自动拉起，不需要 mtwifi-up。
+  # ---------------------------------------------------------------------------
+  echo "==> [24b] K2P(23.05)：注入 /etc/init.d/mt7615e（关机前 rmmod，DBDC 热重启兜底）"
+  INIT_DIR="files/etc/init.d"
+  mkdir -p "$INIT_DIR"
+  cat > "$INIT_DIR/mt7615e" <<'MT7615E_EOF'
+#!/bin/sh /etc/rc.common
+# K2P (immortalwrt 23.05, open-source mt76): unload mt7615e before shutdown/reboot.
+# MT7615D DBDC occasionally fails to bring up the second radio after a warm reboot
+# (openwrt/mt76#316). rmmod'ing the driver on shutdown makes the next boot a clean
+# first-time probe. Harmless if the module is built-in or not loaded.
+START=52
+STOP=52
+
+start() {
+	return 0
+}
+
+stop() {
+	rmmod mt7615e 2>/dev/null
+	return 0
+}
+MT7615E_EOF
+  chmod 755 "$INIT_DIR/mt7615e"
+  # rc.d 链接交给首启的 uci-defaults 生成（跨平台，别在构建机上 ln -s）
+  mkdir -p files/etc/uci-defaults
+  cat > files/etc/uci-defaults/99-enable-mt7615e-stop <<'UCIEOF'
+#!/bin/sh
+# 让 /etc/init.d/mt7615e 生成 /etc/rc.d 链接，关机时才会被调到 stop()
+[ -x /etc/init.d/mt7615e ] && /etc/init.d/mt7615e enable
+exit 0
+UCIEOF
+  chmod 755 files/etc/uci-defaults/99-enable-mt7615e-stop
+  echo "    已写入 files/etc/init.d/mt7615e（STOP=52 → rmmod mt7615e）+ uci-defaults enable"
 else
-  echo "==> [24] 非 K2P 机型（TARGET_CONFIG='${TARGET_CONFIG:-}'），跳过 mtwifi 开机拉起注入"
+  echo "==> [24] 非 K2P 机型（TARGET_CONFIG='${TARGET_CONFIG:-}'），跳过 mtwifi/电源关机钩子注入"
 fi
 
 # ===========================================================================

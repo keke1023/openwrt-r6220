@@ -70,6 +70,26 @@ TURBOACC_INCLUDE_SHORTCUT_FE_DRV \
 TARGET_CONFIG="${TARGET_CONFIG:-}"
 
 # ---------------------------------------------------------------------------
+# K2P 同名 config 的分支分叉（与 diy-part1.sh / diy-part2.sh 同一套判定）：
+#   config-18.06/k2p.config → IS_K2P_1806=1（闭源 kmod-mt7615d + luci-app-mtwifi）
+#   config/k2p.config       → IS_K2P_2305=1（开源 mt7615e + wpad-basic-openssl）
+# ❗ 旧实现写的是 `grep -qiE 'k2p'`，会把 23.05 的 phicomm_k2p-32m.config 也当成
+#   闭源 K2P 强制 =y/+n（32m 是开源 mt7615e，会直接编出没驱动的固件）；
+#   现改为精确 `k2p.config` + SOURCE_BRANCH 判定。
+# ---------------------------------------------------------------------------
+SRC_BRANCH="${SOURCE_BRANCH:-openwrt-23.05}"
+IS_K2P_1806=0
+IS_K2P_2305=0
+case "$TARGET_CONFIG" in
+  k2p.config)
+    case "$SRC_BRANCH" in
+      openwrt-18.06*|18.06-k*) IS_K2P_1806=1 ;;
+      *)                       IS_K2P_2305=1 ;;
+    esac
+    ;;
+esac
+
+# ---------------------------------------------------------------------------
 # 16MB 机型共用瘦身（a3004ns / k2p 都适用）
 # ---------------------------------------------------------------------------
 # 只收「有硬证据表明没有任何包依赖它」的项：
@@ -199,8 +219,8 @@ FORCE_ON="libiwinfo libiwinfo-lua libiwinfo-data"
 #      两者 PROVIDES 同一个 wpad，必须确保只有 wpad-basic 是 y。
 #   注：mt_wifi 不进 cfg80211/mac80211，mac80211/wpad-basic 纯为 LuCI 状态页与
 #   iwinfo 保留（首次求稳，约 1MB；验证热重启修复后再评估砍不砍）。
-if echo "$TARGET_CONFIG" | grep -qiE 'k2p'; then
-  echo "==> K2P：闭源 mt_wifi 强制 =y，开源 mt7615e 强制 =n"
+if [ "$IS_K2P_1806" = "1" ]; then
+  echo "==> K2P(18.06)：闭源 mt_wifi 强制 =y，开源 mt7615e 强制 =n"
   FORCE_ON="$FORCE_ON \
 kmod-mt7615d \
 luci-app-mtwifi \
@@ -221,6 +241,48 @@ wpad \
 wpad-mini \
 wpad-basic-openssl \
 wpad-basic-wolfssl \
+"
+elif [ "$IS_K2P_2305" = "1" ]; then
+  # ---------------------------------------------------------------------------
+  # 23.05 的 K2P：**开源 mt7615e**（上游默认）+ wpad-basic-openssl + iptables-legacy
+  #   必须 =y：
+  #     kmod-mt7615e / kmod-mt7615-firmware —— 无线驱动 + 固件（firmware DEPENDS +mt7615e）
+  #     kmod-mac80211 / kmod-cfg80211        —— mt76 依赖的 mac80211 栈
+  #     wpad-basic-openssl                   —— config 选的就是它（比 wpad-openssl 省 ~0.2MiB）
+  #     wireless-regdb / hostapd-common      —— 前者是 wpad 依赖，后者由 wpad-* 的 DEPENDS 带入
+  #     iptables-zz-legacy                   —— ssr-plus 188-6 的 `+iptables` 必须由它提供
+  #                                             （另一个 PROVIDES 候选 iptables-nft 走 nft 后端，
+  #                                              ipset/xt_set 不可用 → 透明代理全废）
+  #   必须 =n：
+  #     wpad-openssl —— mt7621 subtarget 的 DEFAULT_PACKAGES += wpad-openssl（默认 y），
+  #       与 wpad-basic-openssl 同 PROVIDES（wpad），必须压掉；diy-part2 [18] 也已在
+  #       设备块 DEVICE_PACKAGES 补 -wpad-openssl 从源头拔掉，这里是二道保险。
+  #     其它 wpad 变体 / 闭源包（23.05 树里已无 mt7615d，写 =n 只是防将来回潮）。
+  # ---------------------------------------------------------------------------
+  echo "==> K2P(23.05)：开源 mt7615e 强制 =y，闭源/多余 wpad 变体强制 =n"
+  FORCE_ON="$FORCE_ON \
+kmod-mt7615e \
+kmod-mt7615-firmware \
+kmod-mac80211 \
+kmod-cfg80211 \
+wpad-basic-openssl \
+wireless-regdb \
+hostapd-common \
+iptables-zz-legacy \
+ipset \
+"
+  FORCE_OFF="$FORCE_OFF \
+wpad-openssl \
+wpad-wolfssl \
+wpad \
+wpad-mini \
+wpad-basic \
+wpad-basic-mbedtls \
+wpad-basic-wolfssl \
+kmod-mt7615d \
+luci-app-mtwifi \
+iptables-nft \
+ip6tables-nft \
 "
 fi
 
@@ -385,7 +447,9 @@ done
 #   kmod-ipt-offload → xt_FLOWOFFLOAD（含 --hw）
 #   kmod-nf-flow     → 置位 CONFIG_NF_FLOW_TABLE + CONFIG_NF_FLOW_TABLE_HW，
 #                      硬件卸载路径缺此符号会退化，故两者必须同时为 y
-if echo "$TARGET_CONFIG" | grep -qiE 'a3004ns|k2p|wr1200js'; then
+#   23.05 的 K2P 不进这里：它走 fw4 + 软件 flowtable，kmod-nf-flow 由 firewall4
+#   依赖的 kmod-nft-offload 自动带入；xt_FLOWOFFLOAD（iptables 靶）用不上，不必强塞。
+if { echo "$TARGET_CONFIG" | grep -qiE 'a3004ns|wr1200js'; } || [ "$IS_K2P_1806" = "1" ]; then
   for p in kmod-ipt-offload kmod-nf-flow; do
     sed -i "s/^CONFIG_PACKAGE_${p}=.*/CONFIG_PACKAGE_${p}=y/" .config
     grep -q "^CONFIG_PACKAGE_${p}=" .config || echo "CONFIG_PACKAGE_${p}=y" >> .config
@@ -441,13 +505,15 @@ if echo "$TARGET_CONFIG" | grep -qiE 'a3004ns'; then
 fi
 
 # ---------------------------------------------------------------------------
-# K2P 专项复核：闭源 mt_wifi 必须在、开源 mt7615e 必须不在
+# K2P 专项复核（按分支分叉）
+#   18.06：闭源 mt_wifi 必须在、开源 mt7615e 必须不在
+#   23.05：开源 mt7615e 必须在、wpad 变体唯一（wpad-basic-openssl）、iptables-zz-legacy 在
 # ---------------------------------------------------------------------------
 # 这里只「警告不失败」：真正致命的一致性问题（被 select 拉回）由 CI 的
 # 「配置一致性校验」负责 exit 1；本段的价值是把「能开机但没 wifi」这种
 # 静默失败在编译前就喊出来。
-if echo "$TARGET_CONFIG" | grep -qiE 'k2p'; then
-  echo "--- [K2P] 闭源无线栈复核（必须 =y）---"
+if [ "$IS_K2P_1806" = "1" ]; then
+  echo "--- [K2P/18.06] 闭源无线栈复核（必须 =y）---"
   MISSING=""
   for p in kmod-mt7615d luci-app-mtwifi kmod-mac80211 kmod-cfg80211 wpad-basic; do
     grep -qE "^CONFIG_PACKAGE_${p}=y$" .config || MISSING="$MISSING $p"
@@ -460,7 +526,7 @@ if echo "$TARGET_CONFIG" | grep -qiE 'k2p'; then
     echo "OK：kmod-mt7615d + luci-app-mtwifi + wpad-basic 齐备"
   fi
 
-  echo "--- [K2P] 开源 mt7615e 复核（必须未选中；与闭源驱动抢同一张卡）---"
+  echo "--- [K2P/18.06] 开源 mt7615e 复核（必须未选中；与闭源驱动抢同一张卡）---"
   BADC=$(grep -E '^CONFIG_PACKAGE_(kmod-mt7615e|kmod-mt7615-firmware)=[ym]$' .config || true)
   if [ -n "$BADC" ]; then
     echo "$BADC"
@@ -468,7 +534,38 @@ if echo "$TARGET_CONFIG" | grep -qiE 'k2p'; then
   else
     echo "OK：开源 kmod-mt7615e / mt7615-firmware 均未选中"
   fi
+elif [ "$IS_K2P_2305" = "1" ]; then
+  echo "--- [K2P/23.05] 开源无线栈复核（必须 =y：mt7615e + firmware + mac80211 + wpad-basic-openssl）---"
+  MISSING=""
+  for p in kmod-mt7615e kmod-mt7615-firmware kmod-mac80211 kmod-cfg80211 wpad-basic-openssl; do
+    grep -qE "^CONFIG_PACKAGE_${p}=y$" .config || MISSING="$MISSING $p"
+  done
+  if [ -n "$MISSING" ]; then
+    echo "!! 警告：以下无线包未置 y，固件会「能开机、没有 wifi」："
+    for p in $MISSING; do echo "   $p"; done
+    echo "   排查：config 里是否误写 =n；FORCE_ON 是否被跳过；diy-part2 [18] 是否把设备块改坏"
+  else
+    echo "OK：kmod-mt7615e + mt7615-firmware + mac80211 + cfg80211 + wpad-basic-openssl 齐备"
+  fi
 
+  echo "--- [K2P/23.05] 互斥 wpad / 闭源包复核（必须未选中；多选会 PROVIDES 冲突或抢卡）---"
+  BADW=$(grep -E '^CONFIG_PACKAGE_(wpad-openssl|wpad-wolfssl|wpad|wpad-mini|wpad-basic|wpad-basic-mbedtls|wpad-basic-wolfssl|kmod-mt7615d|luci-app-mtwifi)=[ym]$' .config || true)
+  if [ -n "$BADW" ]; then
+    echo "$BADW"
+    echo "!! 警告：多余的 wpad 变体/闭源包仍被选中（23.05 开源 K2P 只需要 wpad-basic-openssl）"
+  else
+    echo "OK：无其它 wpad 变体，无闭源 mt7615d/mtwifi"
+  fi
+
+  echo "--- [K2P/23.05] 代理后端复核（188-6 只支持 iptables：iptables-zz-legacy + ipset 必须 =y）---"
+  for p in iptables-zz-legacy ipset; do
+    grep -qE "^CONFIG_PACKAGE_${p}=y$" .config || echo "   !! 警告：CONFIG_PACKAGE_${p} 不是 y（ssr-plus 188-6 的透明代理/ipset 会失效）"
+  done
+  BADN=$(grep -E '^CONFIG_PACKAGE_(iptables-nft|ip6tables-nft)=[ym]$' .config || true)
+  [ -n "$BADN" ] && { echo "$BADN"; echo "   !! 警告：iptables-nft 被选中 —— 与 ipset/xt_set 不兼容，透明代理会装不上规则"; } || echo "OK：未选 iptables-nft"
+fi
+
+if [ "$IS_K2P_1806" = "1" ] || [ "$IS_K2P_2305" = "1" ]; then
   echo "--- [K2P] PPPoE 复核（当主路由拨号用）---"
   grep -E '^CONFIG_PACKAGE_(ppp|ppp-mod-pppoe)=' .config || echo "（未选中：本机将无法 PPPoE 拨号，只适合做 AP/旁路由）"
 

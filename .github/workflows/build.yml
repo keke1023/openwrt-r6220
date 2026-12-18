@@ -228,6 +228,10 @@ jobs:
         env:
           # 机型名：diy-part2 据此决定是否注入硬件 offload 的 uci-defaults / 防火墙默认项
           TARGET_CONFIG: ${{ matrix.config }}
+          # 源码分支：K2P 在 config/（23.05）与 config-18.06/ 下**同名** k2p.config，
+          # 脚本必须靠 SOURCE_BRANCH 分辨「闭源 mt7615d 的 18.06 K2P」与「开源 mt7615e 的
+          # 23.05 K2P」（IS_K2P_1806 / IS_K2P_2305），漏传会把 23.05 当 18.06 处理。
+          SOURCE_BRANCH: ${{ inputs.source_branch || env.REPO_BRANCH }}
         run: |
           cd openwrt
           # config-hnat 线：改造点完全不同（启用 hnat 节点、HNAT 内建、清 DEVICE_PACKAGES、
@@ -287,6 +291,8 @@ jobs:
         env:
           # 机型名：diy-strip 据此对 16MB 机型追加剔除整个无线子系统 + 整条 USB 链
           TARGET_CONFIG: ${{ matrix.config }}
+          # 源码分支：K2P 同名 config 的分支分叉（18.06 闭源 mt7615d / 23.05 开源 mt7615e）
+          SOURCE_BRANCH: ${{ inputs.source_branch || env.REPO_BRANCH }}
         run: |
           cd openwrt
           if [ "${{ matrix.cfgdir }}" = "config-hnat" ]; then
@@ -300,8 +306,25 @@ jobs:
       - name: 配置一致性校验（kconfig 解析，防剔除项被依赖/select 拉回）
         env:
           TARGET_CONFIG: ${{ matrix.config }}
+          # 源码分支：K2P 在 config/（23.05）与 config-18.06/ 下同名 k2p.config，
+          # 下面的 K2P 反向校验必须按分支分叉（18.06 期望闭源 mt7615d；23.05 期望开源
+          # mt7615e + iptables-zz-legacy/ipset），漏传会把 23.05 按 18.06 断言判死。
+          SOURCE_BRANCH: ${{ inputs.source_branch || env.REPO_BRANCH }}
         run: |
           cd openwrt
+          # 分支分叉判定（与 scripts/diy-part1.sh / diy-part2.sh / diy-strip.sh 同一套规则）：
+          #   config-hnat（MTK SDK 线）不参与；其余按 SOURCE_BRANCH 分 18.06（闭源）/ 23.05（开源）
+          SRC_BRANCH="${{ inputs.source_branch || env.REPO_BRANCH }}"
+          IS_K2P_1806=0; IS_K2P_2305=0
+          if [ "${{ matrix.cfgdir }}" != "config-hnat" ]; then
+            case "$TARGET_CONFIG" in
+              k2p.config)
+                case "$SRC_BRANCH" in
+                  openwrt-18.06*|18.06-k*) IS_K2P_1806=1 ;;
+                  *) IS_K2P_2305=1 ;;
+                esac ;;
+            esac
+          fi
           # 背景：2026-10-31 的构建里，diy-strip 跑完复核显示「USB 链全部未选中」，
           # 但 52 分钟后 package/kernel/linux 打包时却报
           #   Package kmod-usb-net is missing dependencies ... mii.ko
@@ -399,8 +422,8 @@ jobs:
             fi
           fi
 
-          if echo "$CFG" | grep -qE '^k2p\.config$'; then
-            # K2P 反向校验（2026-11-04 起闭源）：mt_wifi 全家必须在，开源 mt7615e 必须不在。
+          if [ "$IS_K2P_1806" = "1" ]; then
+            # K2P 反面校验（2026-11-04 起闭源）：mt_wifi 全家必须在，开源 mt7615e 必须不在。
             # 背景：开源 mt76（2021-10 树）对 MT7615D DBDC 热重启有 bug（radio1 phy
             # 消失 / HOSTAPD_START_FAILED），实机验证无法正常使用，已换回闭源驱动。
             # 三层都要：kmod-mt7615d（驱动）+ mt_wifi（配置/脚本，DEPENDS +wireless-tools）
@@ -424,7 +447,34 @@ jobs:
               echo "$BADC"
               exit 1
             fi
-            echo "OK：K2P 闭源无线栈齐备且无开源 mt7615e"
+            echo "OK：K2P(18.06) 闭源无线栈齐备且无开源 mt7615e"
+          elif [ "$IS_K2P_2305" = "1" ]; then
+            # K2P 反面校验（23.05）：开源 mt7615e 全家必须在；闭源 mt7615d/mt_wifi/mtwifi、
+            # 多余 wpad 变体、iptables-nft（与 ipset/xtables-legacy 互斥）必须不在。
+            # 背景：23.05 上游 K2P 即 DSA + mt76（DEFAULT_PACKAGES 带 wpad-openssl），
+            #   ssr-plus 188-6 走 iptables-legacy + ipset 后端，所以 iptables-zz-legacy/-ipset
+            #   必须在、iptables-nft 必须在外面；wpad 只留 wpad-basic-openssl。
+            MISS=""
+            for p in kmod-mt7615e kmod-mt7615-firmware kmod-mac80211 kmod-cfg80211 \
+                     wpad-basic-openssl iptables-zz-legacy ipset firewall4; do
+              grep -qE "^CONFIG_PACKAGE_${p}=y$" /tmp/resolved.config || MISS="$MISS $p"
+            done
+            if [ -n "$MISS" ]; then
+              echo "!! 失败：以下 23.05 K2P 的开源无线/代理底座包在 kconfig 解析后不是 y："
+              for p in $MISS; do echo "   CONFIG_PACKAGE_${p}"; done
+              echo "!! 排查：config/k2p.config 是否误写 =n；diy-part2 [18] 是否把 -wpad-openssl"
+              echo "         误写成剔除 wpad-basic-openssl；diy-strip 的 FORCE_ON 是否被删"
+              exit 1
+            fi
+            BADC=$(grep -E '^CONFIG_PACKAGE_(kmod-mt7615d|mt_wifi|luci-app-mtwifi|iptables-nft|ip6tables-nft|wpad-openssl|wpad-basic|wpad-basic-mbedtls|wpad-basic-wolfssl)=(y|m)$' /tmp/resolved.config || true)
+            if [ -n "$BADC" ]; then
+              echo "!! 失败：23.05 K2P 残留了不该选的互斥/闭源包（同源变体冲突，或驱动抢卡）："
+              echo "$BADC"
+              echo "   排查：iptables/ip6tables 选 -zz-legacy 时不能同时选 -nft；wpad 只留"
+              echo "         wpad-basic-openssl；闭源 mt7615d/mt_wifi/mtwifi 只在 18.06 线使用。"
+              exit 1
+            fi
+            echo "OK：K2P(23.05) 开源无线栈（mt7615e/-firmware + wpad-basic-openssl）与 iptables-zz-legacy/ipset 齐备，无闭源残留 / 无 iptables-nft"
           fi
 
           # ---- 校验 B2：同源变体包不得同时选中（打包期 check_data_file_clashes → Error 255）----
@@ -644,7 +694,22 @@ jobs:
 
       - name: 体积预算检查（16MB 小闪存机型）
         if: steps.compile.outputs.status == 'success'
+        env:
+          TARGET_CONFIG: ${{ matrix.config }}
+          # 源码分支：K2P 同名 config 靠它分叉（18.06 闭源+fw3 hw offload / 23.05 开源+fw4 软件 offload）
+          SOURCE_BRANCH: ${{ inputs.source_branch || env.REPO_BRANCH }}
         run: |
+          SRC_BRANCH="${{ inputs.source_branch || env.REPO_BRANCH }}"
+          IS_K2P_1806=0; IS_K2P_2305=0
+          if [ "${{ matrix.cfgdir }}" != "config-hnat" ]; then
+            case "$TARGET_CONFIG" in
+              k2p.config)
+                case "$SRC_BRANCH" in
+                  openwrt-18.06*|18.06-k*) IS_K2P_1806=1 ;;
+                  *) IS_K2P_2305=1 ;;
+                esac ;;
+            esac
+          fi
           # ── 硬件加速落地校验 ──
           # 两条线的加速机制完全不同，必须分开验：
           #   config-hnat  → MTK SDK 的 HNAT（FOE 表 + STAG），不经过 nf_flow_table
@@ -789,25 +854,64 @@ jobs:
               echo "OK：DEVICE_PACKAGES 已清空"
             fi
           elif echo "${{ matrix.config }}" | grep -qE '^(a3004ns-dual|k2p|wr1200js)\.config$'; then
-            KC=$(ls -1 openwrt/build_dir/target-*/linux-*/linux-*/.config 2>/dev/null | head -1)
-            if [ -n "$KC" ]; then
-              echo "==> 内核 flowtable 符号（$KC）"
-              grep -E '^CONFIG_NF_FLOW_TABLE(_HW)?=' "$KC" || echo "!! 未找到 NF_FLOW_TABLE 符号"
-              if ! grep -qE '^CONFIG_NF_FLOW_TABLE_HW=[ym]' "$KC"; then
-                echo "!! 失败：CONFIG_NF_FLOW_TABLE_HW 未置位 —— fw3 的 FLOWOFFLOAD --hw 不会生效"
-                echo "   排查：确认 .config 里 CONFIG_PACKAGE_kmod-nf-flow=y（其 KCONFIG 带 NF_FLOW_TABLE_HW）"
+            if [ "$IS_K2P_2305" = "1" ]; then
+              # 23.05 K2P：fw4 + nft flowtable **软件** offload。
+              #   23.05 的 ramips 内核树没有 ralink PPE offload 钩子（无 mtk_offload.c），
+              #   绝不能写 flow_offloading_hw=1（nft flowtable 的 offload 标志会初始化失败，
+              #   防火墙整体起不来）。这里只验：内核有 NF_FLOW_TABLE、fw4 已选、
+              #   uci-defaults 只写 flow_offloading=1（不含 set ..._hw），且 18.06 的
+              #   hw-offload 脚本没有误注入。
+              KC=$(ls -1 openwrt/build_dir/target-*/linux-*/linux-*/.config 2>/dev/null | head -1)
+              if [ -n "$KC" ]; then
+                echo "==> 内核 flowtable 符号（$KC）"
+                grep -E '^CONFIG_NF_FLOW_TABLE(_INET|_IPV4|_IPV6)?=' "$KC" || true
+                if ! grep -qE '^CONFIG_NF_FLOW_TABLE=[ym]' "$KC"; then
+                  echo "!! 失败：CONFIG_NF_FLOW_TABLE 未置位 —— kmod-nft-offload 没编进内核，软件 flow offload 不成立"
+                  echo "   排查：.config 里 CONFIG_PACKAGE_firewall4=y（DEPENDS +kmod-nft-offload）"
+                  exit 1
+                fi
+                if grep -qE '^CONFIG_NF_FLOW_TABLE_HW=[ym]' "$KC"; then
+                  echo "   (注意) 内核带 NF_FLOW_TABLE_HW，但本机无 mtk PPE offload 驱动，仍只走软件路径"
+                fi
+                echo "OK：NF_FLOW_TABLE 已编入（软件 flowtable 路径成立）"
+              else
+                echo "!! 未找到内核 .config，跳过 flowtable 符号校验"
+              fi
+              echo "==> 下发侧：uci-defaults 软件 flow offloading"
+              FD=openwrt/files/etc/uci-defaults/99-k2p-flowoffload
+              [ -f "$FD" ] || { echo "!! 失败：$FD 不存在（diy-part2 第 [17] 段未执行？）"; exit 1; }
+              grep -q "flow_offloading='1'" "$FD" \
+                || { echo "!! 失败：$FD 未写 firewall.@defaults[0].flow_offloading='1'"; exit 1; }
+              if grep -qE "set .*flow_offloading_hw" "$FD"; then
+                echo "!! 失败：$FD 竟然 set flow_offloading_hw —— 23.05 无 PPE offload，fw4 会起不来"
                 exit 1
               fi
-              echo "OK：NF_FLOW_TABLE_HW 已编入，PPE 硬件卸载路径成立"
+              if [ -f openwrt/files/etc/uci-defaults/99-a3004ns-hw-offload ]; then
+                echo "!! 失败：23.05 K2P 误注入了 18.06 的 99-a3004ns-hw-offload（会写 flow_offloading_hw=1）"
+                exit 1
+              fi
+              echo "OK：23.05 K2P 软件 flow offloading 就绪（flow_offloading=1，无 hw offload）"
             else
-              echo "!! 未找到内核 .config，跳过硬件 offload 符号校验"
+              KC=$(ls -1 openwrt/build_dir/target-*/linux-*/linux-*/.config 2>/dev/null | head -1)
+              if [ -n "$KC" ]; then
+                echo "==> 内核 flowtable 符号（$KC）"
+                grep -E '^CONFIG_NF_FLOW_TABLE(_HW)?=' "$KC" || echo "!! 未找到 NF_FLOW_TABLE 符号"
+                if ! grep -qE '^CONFIG_NF_FLOW_TABLE_HW=[ym]' "$KC"; then
+                  echo "!! 失败：CONFIG_NF_FLOW_TABLE_HW 未置位 —— fw3 的 FLOWOFFLOAD --hw 不会生效"
+                  echo "   排查：确认 .config 里 CONFIG_PACKAGE_kmod-nf-flow=y（其 KCONFIG 带 NF_FLOW_TABLE_HW）"
+                  exit 1
+                fi
+                echo "OK：NF_FLOW_TABLE_HW 已编入，PPE 硬件卸载路径成立"
+              else
+                echo "!! 未找到内核 .config，跳过硬件 offload 符号校验"
+              fi
+              echo "==> 下发侧：image 默认 firewall 配置"
+              grep -E 'flow_offloading' openwrt/package/network/config/firewall/files/firewall.config \
+                || { echo "!! 失败：firewall.config 未带 flow_offloading 选项"; exit 1; }
+              echo "==> 下发侧：首次启动补齐脚本"
+              ls -l openwrt/files/etc/uci-defaults/99-a3004ns-hw-offload \
+                || { echo "!! 失败：uci-defaults 未注入（diy-part2 第17段未执行？）"; exit 1; }
             fi
-            echo "==> 下发侧：image 默认 firewall 配置"
-            grep -E 'flow_offloading' openwrt/package/network/config/firewall/files/firewall.config \
-              || { echo "!! 失败：firewall.config 未带 flow_offloading 选项"; exit 1; }
-            echo "==> 下发侧：首次启动补齐脚本"
-            ls -l openwrt/files/etc/uci-defaults/99-a3004ns-hw-offload \
-              || { echo "!! 失败：uci-defaults 未注入（diy-part2 第17段未执行？）"; exit 1; }
           fi
 
           cd openwrt/bin/targets/*/*
@@ -838,7 +942,10 @@ jobs:
           # QTX_SCH/QTX_CFG 寄存器（scheduler / 限速开关 / weight / resv）。
           # 这些寄存器是否与驱动默认值等价，没有证据，所以必须保留，
           # 不能因为「不做 QoS」就当成可选包剔掉。
-          if echo "${{ matrix.config }}" | grep -qE '^(a3004ns-dual|k2p)\.config$'; then
+          # 仅限 MTK SDK / 18.06 线（config-hnat 与 config-18.06）：23.05 官方树里
+          # 没有这个包（QDMA 驱动只在 padavanonly 的 SDK 线），23.05 K2P 跳过。
+          if echo "${{ matrix.config }}" | grep -qE '^(a3004ns-dual|k2p)\.config$' && \
+             [ "${{ matrix.cfgdir }}" != "config" ]; then
             for p in mtkhqos_util; do
               grep -q "^$p " "$MAN" || MISSING="$MISSING $p"
             done
@@ -848,13 +955,34 @@ jobs:
               grep -q "^$p " "$MAN" || MISSING="$MISSING $p"
             done
           fi
-          if echo "${{ matrix.config }}" | grep -qE '^k2p\.config$'; then
+          if [ "$IS_K2P_1806" = "1" ]; then
             # 闭源无线三层 + 定时重启必须真的进镜像。
             # 这几个包「没进」时固件照样能开机：界面在、菜单能点，只是没信号 / 不会重启，
             # 属于最难发现的假成功，必须用 manifest 硬卡。
             for p in kmod-mt7615d mt_wifi wpad-basic luci-app-mtwifi luci-app-autoreboot; do
               grep -q "^$p " "$MAN" || MISSING="$MISSING $p"
             done
+          elif [ "$IS_K2P_2305" = "1" ]; then
+            # 23.05 K2P：开源 mt7615e 全家 + wpad-basic-openssl + iptables-legacy/ipset
+            # 后端 + ssr-plus/xray + ngrokc + 定时重启都必须真的进镜像（缺任一项就是
+            # 「能开机、功能没了」的假成功）；同时闭源 dt/mtwifi、多余 wpad、
+            # iptables-nft、fw3(firewall) 必须不在。
+            for p in kmod-mt7615e kmod-mt7615-firmware wpad-basic-openssl \
+                     iptables-zz-legacy ipset firewall4 dnsmasq-full \
+                     luci-app-autoreboot; do
+              grep -q "^$p " "$MAN" || MISSING="$MISSING $p"
+            done
+            BADM=""
+            for p in kmod-mt7615d mt_wifi luci-app-mtwifi wpad-openssl wpad-basic \
+                     wpad-basic-mbedtls wpad-basic-wolfssl iptables-nft firewall frpc; do
+              grep -q "^$p " "$MAN" && BADM="$BADM $p"
+            done
+            if [ -n "$BADM" ]; then
+              echo "!! 失败：23.05 K2P manifest 里出现了本该排除的包:$BADM"
+              echo "   排查：iptables-nft/fw3 与 -zz-legacy/fw4 互斥；wpad 只能留 wpad-basic-openssl；"
+              echo "         frpc 已按用户要求关闭（16MB 放不下）；闭源 dt/mtwifi 只在 18.06 线。"
+              exit 1
+            fi
           fi
           if echo "${{ matrix.config }}" | grep -qE '^zte_e8821\.config$'; then
             # E8821：ath10k-ct(smallbuffers) + qca988x 固件 + ath9k + 5 口交换机 + zram + 定时重启
