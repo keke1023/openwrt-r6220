@@ -4,7 +4,7 @@ on:
   workflow_dispatch:        # 手动在 Actions 页面点 "Run workflow" 触发
     inputs:
       targets:
-        description: '只编译指定机型：逗号分隔的 config 基名，模糊匹配。留空=编译全部(仍跳过ramips)。示例：dw33d,rax3000m'
+        description: '只编译指定机型：逗号分隔的 config 基名，模糊匹配；关键字前加 = 为精确匹配基名（=k2p 只编 k2p.config，不带 phicomm_k2p-32m）。留空=编译全部(仍跳过ramips)。示例：dw33d,rax3000m,=k2p'
         required: false
         default: ''
       source_branch:
@@ -77,13 +77,19 @@ jobs:
             # 临时跳过 ramips(mt7621) 机型：删除/注释下一行即可恢复 mt7621 编译
             # [ "$arch" = "ramips" ] && continue
             # 若指定了 targets，仅保留基名包含任一关键字的机型
+            #   kw 以 = 开头 → 精确匹配基名（config 去掉 .config 后缀），解决 k2p 会顺带匹上 phicomm_k2p-32m 的问题
             if [ -n "$TARGETS" ]; then
               hit=0
               IFS=',' read -ra KW <<< "$TARGETS"
               for kw in "${KW[@]}"; do
                 kw=$(echo "$kw" | tr -d '[:space:]')
                 [ -z "$kw" ] && continue
-                if echo "$name" | grep -qiF -- "$kw"; then hit=1; break; fi
+                case "$kw" in
+                  =*)
+                    if [ "$name" = "${kw#=}" ]; then hit=1; break; fi ;;
+                  *)
+                    if echo "$name" | grep -qiF -- "$kw"; then hit=1; break; fi ;;
+                esac
               done
               [ "$hit" -eq 0 ] && continue
             fi
