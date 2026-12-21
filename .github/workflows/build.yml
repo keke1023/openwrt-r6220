@@ -531,6 +531,37 @@ jobs:
             echo "OK：WR1200JS 开源双芯片齐备（mt7603 + mt76x2），无 mt7615 / 无多余 wpad"
           fi
 
+          if echo "$CFG" | grep -qE '^xiaomi_mi-router-4a-gigabit\.config$'; then
+            # 小米 4A 千兆版反向校验：与 WR1200JS 同款开源双芯片（MT7603E 2.4G + MT7612E 5G），
+            # 上游 DEVICE_PACKAGES 就是 kmod-mt7603 + kmod-mt76x2。wpad 走 wpad-basic
+            # （diy-part2 [23] 已给设备块补 -wpad-openssl 摘掉默认的 wpad-openssl）。
+            # 少了任一 kmod 的后果都是「能开机、没 wifi」，编译不报错，必须硬卡。
+            MISS=""
+            for p in kmod-mt7603 kmod-mt76x2 kmod-mac80211 kmod-cfg80211 wpad-basic; do
+              grep -qE "^CONFIG_PACKAGE_${p}=y$" /tmp/resolved.config || MISS="$MISS $p"
+            done
+            if [ -n "$MISS" ]; then
+              echo "!! 失败：以下开源无线包在 kconfig 解析后不是 y："
+              for p in $MISS; do echo "   CONFIG_PACKAGE_${p}"; done
+              echo "!! 排查：config 里是否误写 =n；mt7621.mk 的 DEVICE_PACKAGES 是否被 diy-part2 第 [6/7/8] 段误剔"
+              exit 1
+            fi
+            BADM=$(grep -E '^CONFIG_PACKAGE_(kmod-mt7615e|kmod-mt7615-firmware|kmod-mt7615d|luci-app-mtwifi)=(y|m)$' /tmp/resolved.config || true)
+            if [ -n "$BADM" ]; then
+              echo "!! 失败：mt7615 相关包被选中（本机没有该芯片，多占约 1MB，且与 wpad-basic 抢 hostapd）："
+              echo "$BADM"
+              exit 1
+            fi
+            BADW=$(grep -E '^CONFIG_PACKAGE_(wpad-openssl|wpad-wolfssl|wpad|wpad-mini)=(y|m)$' /tmp/resolved.config || true)
+            if [ -n "$BADW" ]; then
+              echo "!! 失败：除 wpad-basic 之外还有别的 wpad 变体被选中（PROVIDES 冲突）："
+              echo "$BADW"
+              echo "!! 排查：target.mk 的 DEFAULT_PACKAGES += wpad-openssl 是否已被 diy-part2 第 [23] 段用 -wpad-openssl 排除"
+              exit 1
+            fi
+            echo "OK：小米 4A 千兆版开源双芯片齐备（mt7603 + mt76x2 + wpad-basic），无 mt7615 / 无多余 wpad"
+          fi
+
           # ---- 校验 C：luci 硬依赖必须齐备（上次 Error 255 的直接原因）----
           for p in libiwinfo libiwinfo-lua libiwinfo-data; do
             if ! grep -qE "^CONFIG_PACKAGE_${p}=y$" .config; then
@@ -545,7 +576,7 @@ jobs:
           #   默认值在 mipsel 上是 Libev_Client。config 里若误写 NONE_Client=y，
           #   ss-local/ss-redir 会静默消失 —— 编译不报错，刷进机器却发现 ss 节点起不来。
           #   这里用解析后的视图判一次，避免「能编、功能没了」这种最贵的失败。
-          if echo "$CFG" | grep -qE '^(a3004ns-dual|k2p|wr1200js|zte_e8821)\.config$'; then
+          if echo "$CFG" | grep -qE '^(a3004ns-dual|k2p|wr1200js|zte_e8821|xiaomi_mi-router-4a-gigabit)\.config$'; then
             if ! grep -qE '^CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Shadowsocks_Libev_Client=y$' /tmp/resolved.config; then
               echo "!! 失败：Shadowsocks-libev 客户端未被选中（ss 协议将不可用）"
               echo "   排查：config 里是否残留 INCLUDE_Shadowsocks_NONE_Client=y（choice 互斥）"
@@ -579,14 +610,14 @@ jobs:
               exit 1
             fi
           done
-          if echo "${{ matrix.config }}" | grep -qE '^(k2p|wr1200js|zte_e8821)\.config$'; then
+          if echo "${{ matrix.config }}" | grep -qE '^(k2p|wr1200js|zte_e8821|xiaomi_mi-router-4a-gigabit)\.config$'; then
             for p in luci-app-ngrokc ngrokc; do
               grep -qE "^CONFIG_PACKAGE_${p}=y$" .config \
                 || { echo "!! 失败：${{ matrix.config }} 期望 $p=y，最终 .config 里没有"; exit 1; }
             done
             echo "OK：核心包已选中（luci-app-ssr-plus / xray-core / luci-app-ngrokc / ngrokc）"
           fi
-          if echo "${{ matrix.config }}" | grep -qE '^(k2p|zte_e8821)\.config$'; then
+          if echo "${{ matrix.config }}" | grep -qE '^(k2p|zte_e8821|xiaomi_mi-router-4a-gigabit)\.config$'; then
             for p in luci-app-autoreboot; do
               grep -qE "^CONFIG_PACKAGE_${p}=y$" .config \
                 || { echo "!! 失败：${{ matrix.config }} 期望 $p=y（定时重启），最终 .config 里没有"; exit 1; }
@@ -645,7 +676,7 @@ jobs:
           # 回落到默认值而我们看不出来（体积检查只会看到镜像偏大，却不知原因）。
           BS=$(grep -E '^CONFIG_TARGET_SQUASHFS_BLOCK_SIZE=' /tmp/resolved.config | cut -d= -f2)
           echo "==> squashfs 块大小（kconfig 解析结果）：${BS:-未设置→默认 256} KiB"
-          if echo "${{ matrix.config }}" | grep -qE '^(k2p|wr1200js|zte_e8821)\.config$'; then
+          if echo "${{ matrix.config }}" | grep -qE '^(k2p|wr1200js|zte_e8821|xiaomi_mi-router-4a-gigabit)\.config$'; then
             if [ "${BS:-}" != "1024" ]; then
               echo "!! 失败：${{ matrix.config }} 期望 CONFIG_TARGET_SQUASHFS_BLOCK_SIZE=1024，实际 '${BS:-}'"
               exit 1
@@ -853,7 +884,7 @@ jobs:
               fi
               echo "OK：DEVICE_PACKAGES 已清空"
             fi
-          elif echo "${{ matrix.config }}" | grep -qE '^(a3004ns-dual|k2p|wr1200js)\.config$'; then
+          elif echo "${{ matrix.config }}" | grep -qE '^(a3004ns-dual|k2p|wr1200js|xiaomi_mi-router-4a-gigabit)\.config$'; then
             if [ "$IS_K2P_2305" = "1" ]; then
               # 23.05 K2P：fw4 + nft flowtable **软件** offload。
               #   23.05 的 ramips 内核树没有 ralink PPE offload 钩子（无 mtk_offload.c），
@@ -950,7 +981,7 @@ jobs:
               grep -q "^$p " "$MAN" || MISSING="$MISSING $p"
             done
           fi
-          if echo "${{ matrix.config }}" | grep -qE '^(k2p|wr1200js)\.config$'; then
+          if echo "${{ matrix.config }}" | grep -qE '^(k2p|wr1200js|xiaomi_mi-router-4a-gigabit)\.config$'; then
             for p in ngrokc luci-app-ngrokc; do
               grep -q "^$p " "$MAN" || MISSING="$MISSING $p"
             done
@@ -981,6 +1012,26 @@ jobs:
               echo "!! 失败：23.05 K2P manifest 里出现了本该排除的包:$BADM"
               echo "   排查：iptables-nft/fw3 与 -zz-legacy/fw4 互斥；wpad 只能留 wpad-basic-openssl；"
               echo "         frpc 已按用户要求关闭（16MB 放不下）；闭源 dt/mtwifi 只在 18.06 线。"
+              exit 1
+            fi
+          fi
+          if echo "${{ matrix.config }}" | grep -qE '^xiaomi_mi-router-4a-gigabit\.config$'; then
+            # 小米 4A 千兆版：开源双芯片 + wpad-basic + zram/bbr/irqbalance + ngrokc + 定时重启
+            # 必须真的进镜像；互斥项（其它 wpad 变体 / mt7615 全家 / frpc）必须不在。
+            for p in kmod-mt7603 kmod-mt76x2 wpad-basic kmod-zram kmod-tcp-bbr \
+                     irqbalance luci-app-ngrokc ngrokc luci-app-autoreboot; do
+              grep -q "^$p " "$MAN" || MISSING="$MISSING $p"
+            done
+            BADM=""
+            for p in wpad-openssl wpad-mini wpad-basic-openssl wpad-basic-wolfssl \
+                     kmod-mt7615e kmod-mt7615-firmware kmod-mt7615d luci-app-mtwifi \
+                     frpc luci-app-frpc; do
+              grep -q "^$p " "$MAN" && BADM="$BADM $p"
+            done
+            if [ -n "$BADM" ]; then
+              echo "!! 失败：小米 4A 千兆版 manifest 里出现了本该排除的包:$BADM"
+              echo "   排查：wpad 只能留 wpad-basic（diy-part2 [23] 的 -wpad-openssl 是否生效）；"
+              echo "         本机无 MT7615 芯片；frpc 未在配置中启用。"
               exit 1
             fi
           fi
@@ -1042,12 +1093,16 @@ jobs:
           #                            弃用原厂 permanent_config 换回 320k）
           #     zte_e8821    = 16000k（diy-part2 第25段注入的设备定义；
           #                            DTS firmware = reg <0x50000 0xfa0000>，art 在 0xff0000）
-          if echo "${{ matrix.config }}" | grep -qE '^(a3004ns-dual|k2p|wr1200js|zte_e8821)\.config$'; then
+          #     xiaomi_mi-router-4a-gigabit = 14848k（上游 mt7621_xiaomi_mi-router-4a-3g-v2.dtsi：
+          #                            firmware = reg <0x180000 0xe80000>；前面是原厂各小分区）
+          if echo "${{ matrix.config }}" | grep -qE '^(a3004ns-dual|k2p|wr1200js|zte_e8821|xiaomi_mi-router-4a-gigabit)\.config$'; then
             SYS=$(ls -1 *squashfs-sysupgrade.bin 2>/dev/null | head -1)
             [ -z "$SYS" ] && { echo "!! 未找到 squashfs-sysupgrade 镜像"; exit 1; }
             SZ=$(stat -c%s "$SYS")
             if echo "${{ matrix.config }}" | grep -qE '^(k2p|wr1200js)\.config$'; then
               LIMIT=$((16064*1024)); LIMITK=16064
+            elif echo "${{ matrix.config }}" | grep -qE '^xiaomi_mi-router-4a-gigabit\.config$'; then
+              LIMIT=$((14848*1024)); LIMITK=14848
             elif echo "${{ matrix.config }}" | grep -qE '^zte_e8821\.config$'; then
               LIMIT=$((16000*1024)); LIMITK=16000
             else

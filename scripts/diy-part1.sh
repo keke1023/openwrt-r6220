@@ -116,9 +116,13 @@ echo "==> helloworld 已就绪，luci-app-ssr-plus 来自：package/helloworld/l
 #       QCA9563 内置 2.4G + QCA9882(PCIe 5G) + QCA8337N 五口。5G 固件 qca988x-ct 本身
 #       ~0.6MiB 且压缩率低，与 xray 一起装必须 pin；否则 master 的 xray v26（squashfs 内
 #       ~7.5MiB）在 16000k 分区里连 1MiB overlay 都留不出来。
+#   xiaomi_mi-router-4a-gigabit.config —— 小米路由器 4A 千兆版（ramips/mt7621，
+#       16MB SPI NOR / 128MB DDR3，MT7603E 2.4G + MT7612E 5G 双开源 mt76 芯片）。
+#       firmware 分区只有 0xe80000 = 14848k，比 K2P/WR1200JS 还小 1.2MiB，
+#       不 pin 到 xray v1.8.24 必爆；走与 wr1200js 同一套 pin + 精简补丁。
 # ⚠️ 这里必须写精确名：早期写成 *k2p*，会把 23.05 的 phicomm_k2p-32m.config（32MB，
 #    本来该走 master 最新 xray）一起 pin 到 a201839 + 旧 xray，属于误伤。
-SMALL_FLASH_PATTERNS="a3004ns-dual.config k2p.config ezviz_cs-w3-wd1200g.config wr1200js.config zte_e8821.config"
+SMALL_FLASH_PATTERNS="a3004ns-dual.config k2p.config ezviz_cs-w3-wd1200g.config wr1200js.config zte_e8821.config xiaomi_mi-router-4a-gigabit.config"
 PIN_COMMIT="a201839"
 # 23.05 分支的 K2P（同名 k2p.config）单独 pin 到 24a191ce（2024-09-13，ssr-plus 188-6
 # + xray-core v1.8.24）：
@@ -335,11 +339,11 @@ case "$TARGET_CONFIG" in
       echo "    OK：mt7615d 版本 $(grep -m1 '^PKG_VERSION:=' "$MT15D_MK" | cut -d= -f2)，mtwifi 前端齐备"
     fi
     ;;
-  *wr1200js*)
-    # WR1200JS：上游 DEVICE_PACKAGES 就是 kmod-mt7603 + kmod-mt76x2（开源），
-    #   不需要像 K2P 那样换驱动，但要确认本分支的 mt76 里确实定义了这两个包
-    #   —— 少了任一 kmod，固件会「能开机、没 wifi」，而且不报错。
-    echo "==> WR1200JS：校验本分支自带的开源 mt76 包（mt7603 + mt76x2）"
+  *wr1200js*|*xiaomi_mi-router-4a-gigabit*)
+    # WR1200JS / 小米 4A 千兆版：上游 DEVICE_PACKAGES 就是 kmod-mt7603 + kmod-mt76x2（开源，
+    #   MT7603E 2.4G + MT7612E 5G 两颗独立芯片），不需要像 K2P 那样换驱动，但要确认本分支的
+    #   mt76 里确实定义了这两个包 —— 少了任一 kmod，固件会「能开机、没 wifi」，而且不报错。
+    echo "==> ${TARGET_CONFIG%.config}：校验本分支自带的开源 mt76 包（mt7603 + mt76x2）"
     MT76_MK="package/kernel/mt76/Makefile"
     if [ ! -f "$MT76_MK" ]; then
       echo "!! 错误：$MT76_MK 不存在 —— 本分支没有 mt76，开源无线方案不成立"

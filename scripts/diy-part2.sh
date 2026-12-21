@@ -772,10 +772,11 @@ fi
 #      原厂 16M 配置（本段）单独注入一份；kmod-zram 由各自 config 提供。
 #   门控机型：ezviz_cs-w3-wd1200g（2026-11-03）、k2p（2026-11-04，同 118MB
 #   内存 + 16MB 闪存 + xray，实测同款风险）、wr1200js（2026-11-05，128MB +
-#   开源 mt76 无闭源 slab，zram/GOMEMLIMIT 作为零成本保险对齐）。其它机型要
+#   开源 mt76 无闭源 slab，zram/GOMEMLIMIT 作为零成本保险对齐）、小米 4A 千兆版
+#   （2026-12-21，与 wr1200js 同 SoC/同无线组合，对齐）。其它机型要
 #   加：改本段正则 + 在对应 config 里加 CONFIG_PACKAGE_kmod-zram=y。
 # ---------------------------------------------------------------------------
-if echo "${TARGET_CONFIG:-}" | grep -qE '^(ezviz_cs-w3-wd1200g|k2p|wr1200js|zte_e8821)\.config$'; then
+if echo "${TARGET_CONFIG:-}" | grep -qE '^(ezviz_cs-w3-wd1200g|k2p|wr1200js|zte_e8821|xiaomi_mi-router-4a-gigabit)\.config$'; then
   echo "==> [16b] ${TARGET_CONFIG%%.config}：注入 xray 内存保险 + zram"
   mkdir -p files/etc/init.d files/etc/uci-defaults
   cat > files/etc/init.d/zramswap <<'ZRAMEOF'
@@ -820,7 +821,7 @@ UCIEOF
   chmod +x files/etc/uci-defaults/99-xray-memopt
   echo "  已注入 zramswap(32MB) + 99-xray-memopt（GOGC=75 GOMEMLIMIT=32MiB）"
 else
-  echo "==> [16b] 非 ezviz/k2p/wr1200js/zte_e8821 机型，跳过内存保险注入"
+  echo "==> [16b] 非 ezviz/k2p/wr1200js/zte_e8821/小米4A千兆 机型，跳过内存保险注入"
 fi
 
 # ---------------------------------------------------------------------------
@@ -835,9 +836,9 @@ fi
 #   兼容性：helloworld master 与 pin 的 a201839 两个版本的 gen_config.lua 均
 #   含 "local Xray = {" 且均无 policy 字段（2026-11-04 逐一核实），注入点稳定。
 #   兜底：已含 bufferSize 则跳过（幂等）；找不到锚点则报错退出，绝不瞎写。
-#   门控机型：128MB 内存 + 跑 xray 的三台（ezviz / k2p / wr1200js）。
+#   门控机型：128MB 内存 + 跑 xray 的机型（ezviz / k2p / wr1200js / 小米4A千兆）。
 # ---------------------------------------------------------------------------
-if echo "${TARGET_CONFIG:-}" | grep -qE '^(ezviz_cs-w3-wd1200g|k2p|wr1200js|zte_e8821)\.config$'; then
+if echo "${TARGET_CONFIG:-}" | grep -qE '^(ezviz_cs-w3-wd1200g|k2p|wr1200js|zte_e8821|xiaomi_mi-router-4a-gigabit)\.config$'; then
   echo "==> [16c] ${TARGET_CONFIG%%.config}：注入 xray bufferSize 内存瘦身"
   GEN="package/helloworld/luci-app-ssr-plus/root/usr/share/shadowsocksr/gen_config.lua"
   if [ ! -f "$GEN" ]; then
@@ -874,7 +875,7 @@ PYEOF
   [ $? -ne 0 ] && { echo "  !! 错误：gen_config.lua 补丁失败"; exit 1; }
   grep -n -A 3 "bufferSize" "$GEN" | head -12 | sed 's/^/     /'
 else
-  echo "==> [16c] 非 ezviz/k2p/wr1200js/zte_e8821 机型，跳过 xray bufferSize 注入"
+  echo "==> [16c] 非 ezviz/k2p/wr1200js/zte_e8821/小米4A千兆 机型，跳过 xray bufferSize 注入"
 fi
 
 # ---------------------------------------------------------------------------
@@ -884,12 +885,12 @@ fi
 #     k2p      —— default_qdisc=fq + bbr（NET_SCH_FQ 已由 mt7615d KCONFIG 强制内建）
 #     wr1200js —— 仅 bbr（MT7621 双核，qdisc 保持默认 fq_codel；内核未必编了
 #                 纯 fq，不写 default_qdisc 避免指向不存在的 qdisc；BBR 自带
-#                 pacing，不依赖 fq）
+#                 pacing，不依赖 fq）；小米 4A 千兆版同（同 SoC/同开源 mt76）。
 #   双保险下发：
 #     a) files/etc/sysctl.d/99-bbr.conf —— /etc/init.d/sysctl 每次开机加载
 #     b) files/etc/uci-defaults/99-tcp-bbr —— 首启追加到 /etc/sysctl.conf
 #        （grep 幂等，重复执行无害）
-if echo "${TARGET_CONFIG:-}" | grep -qE '^(k2p|wr1200js)\.config$'; then
+if echo "${TARGET_CONFIG:-}" | grep -qE '^(k2p|wr1200js|xiaomi_mi-router-4a-gigabit)\.config$'; then
   echo "==> [16d] ${TARGET_CONFIG%%.config}：注入 BBR sysctl"
   mkdir -p files/etc/sysctl.d files/etc/uci-defaults
   if [ "$IS_K2P_1806" = "1" ]; then
@@ -916,7 +917,7 @@ BBR_UCI
   echo "  --- 99-bbr.conf 内容 ---"
   sed 's/^/     /' files/etc/sysctl.d/99-bbr.conf
 else
-  echo "==> [16d] 非 k2p/wr1200js 机型，跳过 BBR sysctl 注入"
+  echo "==> [16d] 非 k2p/wr1200js/小米4A千兆 机型，跳过 BBR sysctl 注入"
 fi
 
 # ---------------------------------------------------------------------------
@@ -946,7 +947,7 @@ fi
 #   经 uci-defaults 写 firewall4 的 @defaults[0].flow_offloading=1（不碰 fw3 的
 #   firewall.config —— 23.05 那棵树里该文件属于 firewall3 包，不是实际生效的配置）。
 # ---------------------------------------------------------------------------
-if { echo "${TARGET_CONFIG:-}" | grep -qiE 'a3004ns|wr1200js'; } || [ "$IS_K2P_1806" = "1" ]; then
+if { echo "${TARGET_CONFIG:-}" | grep -qiE 'a3004ns|wr1200js|xiaomi_mi-router-4a-gigabit'; } || [ "$IS_K2P_1806" = "1" ]; then
   echo "==> [17] 注入硬件 offload（$TARGET_CONFIG）：fw3 flow_offloading_hw=1"
 
   FW_CONF="package/network/config/firewall/files/firewall.config"
@@ -1305,7 +1306,7 @@ fi
 # ⚠️ 顺序前提：本段必须在 `make defconfig` 之前跑（diy-part2 正好在 feeds install
 #    之后、defconfig 之前），否则依赖变更不生效。
 # ===========================================================================
-if echo "${TARGET_CONFIG:-}" | grep -qE '^(k2p|ezviz_cs-w3-wd1200g|wr1200js|zte_e8821)\.config$'; then
+if echo "${TARGET_CONFIG:-}" | grep -qE '^(k2p|ezviz_cs-w3-wd1200g|wr1200js|zte_e8821|xiaomi_mi-router-4a-gigabit)\.config$'; then
   echo "==> [20] 小闪存 16M 机型体积瘦身（${TARGET_CONFIG}）：为 luci-app-ngrokc 腾空间"
   SSRP_MK="package/helloworld/luci-app-ssr-plus/Makefile"
   MT7621_TMK="target/linux/ramips/mt7621/target.mk"
@@ -1422,7 +1423,7 @@ else
 fi
 
 # ===========================================================================
-# [23] WR1200JS：DEVICE_PACKAGES 补 -wpad-openssl（把默认 wpad-openssl 换成 wpad-basic）
+# [23] WR1200JS / 小米 4A 千兆版：DEVICE_PACKAGES 补 -wpad-openssl（把默认 wpad-openssl 换成 wpad-basic）
 # ---------------------------------------------------------------------------
 # 为什么必须改源码 mk 而不能只写 config：
 #   target/linux/ramips/mt7621/target.mk 里有
@@ -1430,6 +1431,7 @@ fi
 #   wpad-openssl 是「默认 y」身份；config 里写 wpad-openssl=n 会被 defconfig 翻回 =y，
 #   与本 config 选中的 wpad-basic 撞同一个 PROVIDES（wpad），opkg 安装期报
 #   check_data_file_clashes / 镜像里出现两份 hostapd。
+#   小米 4A 千兆版与 WR1200JS 同属 mt7621，同样吃这个默认项，所以两台一起打。
 #
 # 手法：OpenWrt 的 include/target.mk 会把 DEFAULT_PACKAGES 里 "-pkg" 形式的项
 #   用 filter-out 从最终列表中剔掉，所以只要在**设备块**的 DEVICE_PACKAGES 里出现
@@ -1440,75 +1442,77 @@ fi
 #   kmod-usb-ledtrig-usbport 剔掉并把续行合并成单行，所以这里拿到的通常是
 #   "  DEVICE_PACKAGES := kmod-mt7603 kmod-mt76x2" 这样一行；本段仍按「逻辑行」
 #   处理（吃掉续行再拼），避免那段没跑时留下悬挂反斜杠。
+# 小米 4A 千兆版上游 DEVICE_PACKAGES 就是单行 "kmod-mt7603 kmod-mt76x2"（无 USB 包）。
 # 幂等：已含 -wpad-openssl 就跳过。
 # ===========================================================================
-if echo "${TARGET_CONFIG:-}" | grep -qE '^wr1200js\.config$'; then
+if echo "${TARGET_CONFIG:-}" | grep -qE '^(wr1200js|xiaomi_mi-router-4a-gigabit)\.config$'; then
   MK="target/linux/ramips/image/mt7621.mk"
   if [ -f "$MK" ]; then
-    echo "==> [23] WR1200JS：DEVICE_PACKAGES 补 -wpad-openssl（换用 wpad-basic）"
+    echo "==> [23] ${TARGET_CONFIG%.config}：DEVICE_PACKAGES 补 -wpad-openssl（换用 wpad-basic）"
     python3 - "$MK" <<'PYEOF'
 import re, sys
 p = sys.argv[1]
 s = open(p, encoding="utf-8").read()
-key = "define Device/youhua_wr1200js"
-i = s.find(key)
-if i < 0:
-    print("  !! 错误：%s 里找不到 %s" % (p, key))
-    sys.exit(1)
-j = s.find("\nendef", i)
-if j < 0:
-    print("  !! 错误：%s 块未闭合（缺 endef）" % key)
-    sys.exit(1)
-
-block = s[i:j]
-lines = block.split("\n")
-hit = False
-for idx, ln in enumerate(lines):
-    if not re.match(r"^\s*DEVICE_PACKAGES\s*:?=", ln):
-        continue
-    hit = True
-    end = idx
-    while lines[end].rstrip().endswith("\\") and end + 1 < len(lines):
-        end += 1
-    merged = " ".join(x.rstrip().rstrip("\\").strip() for x in lines[idx:end + 1])
-    merged = re.sub(r"\s+", " ", merged).strip()
-    if "-wpad-openssl" in merged.split():
-        print("  已含 -wpad-openssl，跳过（幂等）：%s" % merged)
-        sys.exit(0)
-    newline = "  " + merged + " -wpad-openssl"
-    lines[idx:end + 1] = [newline]
-    print("  before: %s" % merged)
-    print("  after : %s" % newline.strip())
-    break
-
-if not hit:
-    lines.insert(1, "  DEVICE_PACKAGES := -wpad-openssl")
-    print("  块内无 DEVICE_PACKAGES 行，已插入：DEVICE_PACKAGES := -wpad-openssl")
-
-newblock = "\n".join(lines)
-s2 = s[:i] + newblock + s[j:]
-
-# 自检：define/endef 数量不变，且排除项已落下
+devs = ["youhua_wr1200js", "xiaomi_mi-router-4a-gigabit"]
 d1, e1 = len(re.findall(r"^define ", s, re.M)), len(re.findall(r"^endef", s, re.M))
-d2, e2 = len(re.findall(r"^define ", s2, re.M)), len(re.findall(r"^endef", s2, re.M))
+for dev in devs:
+    key = "define Device/" + dev
+    i = s.find(key)
+    if i < 0:
+        print("  !! 错误：%s 里找不到 %s" % (p, key))
+        sys.exit(1)
+    j = s.find("\nendef", i)
+    if j < 0:
+        print("  !! 错误：%s 块未闭合（缺 endef）" % key)
+        sys.exit(1)
+    block = s[i:j]
+    lines = block.split("\n")
+    hit = False
+    for idx, ln in enumerate(lines):
+        if not re.match(r"^\s*DEVICE_PACKAGES\s*:?=", ln):
+            continue
+        hit = True
+        end = idx
+        while lines[end].rstrip().endswith("\\") and end + 1 < len(lines):
+            end += 1
+        merged = " ".join(x.rstrip().rstrip("\\").strip() for x in lines[idx:end + 1])
+        merged = re.sub(r"\s+", " ", merged).strip()
+        if "-wpad-openssl" in merged.split():
+            print("  [%s] 已含 -wpad-openssl，跳过（幂等）：%s" % (dev, merged))
+            break
+        newline = "  " + merged + " -wpad-openssl"
+        lines[idx:end + 1] = [newline]
+        print("  [%s] before: %s" % (dev, merged))
+        print("  [%s] after : %s" % (dev, newline.strip()))
+        break
+    if not hit:
+        lines.insert(1, "  DEVICE_PACKAGES := -wpad-openssl")
+        print("  [%s] 块内无 DEVICE_PACKAGES 行，已插入：DEVICE_PACKAGES := -wpad-openssl" % dev)
+    s = s[:i] + "\n".join(lines) + s[j:]
+
+d2, e2 = len(re.findall(r"^define ", s, re.M)), len(re.findall(r"^endef", s, re.M))
 if (d1, e1) != (d2, e2):
     print("  !! 错误：define/endef 数量变化 %s -> %s，放弃写入" % ((d1, e1), (d2, e2)))
     sys.exit(1)
-if "-wpad-openssl" not in s2[s2.find(key):s2.find("\nendef", s2.find(key))]:
-    print("  !! 错误：写入后块内仍无 -wpad-openssl")
-    sys.exit(1)
+for dev in devs:
+    key = "define Device/" + dev
+    k = s.find(key)
+    if "-wpad-openssl" not in s[k:s.find("\nendef", k)]:
+        print("  !! 错误：写入后 %s 块内仍无 -wpad-openssl" % dev)
+        sys.exit(1)
 
-open(p, "w", encoding="utf-8").write(s2)
-print("  patched %s: youhua_wr1200js 已排除 wpad-openssl" % p)
+open(p, "w", encoding="utf-8").write(s)
+print("  patched %s: %s 均已排除 wpad-openssl" % (p, " / ".join(devs)))
 PYEOF
-    [ $? -ne 0 ] && { echo "  !! 错误：WR1200JS 的 DEVICE_PACKAGES 补丁失败"; exit 1; }
-    grep -n -A 6 'define Device/youhua_wr1200js' "$MK" | sed 's/^/     /'
+    [ $? -ne 0 ] && { echo "  !! 错误：${TARGET_CONFIG%.config} 的 DEVICE_PACKAGES 补丁失败"; exit 1; }
+    grep -n -A 7 'define Device/youhua_wr1200js' "$MK" | sed 's/^/     /'
+    grep -n -A 7 'define Device/xiaomi_mi-router-4a-gigabit' "$MK" | sed 's/^/     /'
   else
     echo "  !! 错误：找不到 $MK"
     exit 1
   fi
 else
-  echo "==> [23] 非 WR1200JS 机型（TARGET_CONFIG='${TARGET_CONFIG:-}'），跳过 wpad-openssl 排除"
+  echo "==> [23] 非 WR1200JS/小米4A千兆 机型（TARGET_CONFIG='${TARGET_CONFIG:-}'），跳过 wpad-openssl 排除"
 fi
 
 # [24] K2P：闭源 mt_wifi 开机自动拉起接口（修复"重启后无线回到 disabled"）
@@ -2067,10 +2071,22 @@ fi
 #     做法（构建期落文件 + 首启 uci-defaults 兜底，不改任何上游脚本）：
 #       ① files/etc/crontabs/root：放一行格式说明当占位，让 ls 非空，crond 能启动
 #       ② files/etc/uci-defaults/99-autoreboot-cron：确认目录非空 + enable + restart
-#       判定条件用 .config：只有真正选了 luci-app-autoreboot 的机型才注入，
-#       其余机型（含所有 18.06 分支，它们没有这个包）一字不动。
+#       判定条件：优先看已生成的 .config；但 workflow 里 DIY-P2 跑在「加载 config」之前，
+#       此时 .config 还不存在（2026-12-18 23.05 K2P 日志实测：这里永远走 else）→
+#       回退到仓库里的机型 config 源文件（../config*/<TARGET_CONFIG>）。
+#       只有真正选了 luci-app-autoreboot 的机型才注入，其余机型一字不动。
 # ===========================================================================
-if [ -f .config ] && grep -q '^CONFIG_PACKAGE_luci-app-autoreboot=y' .config; then
+AUTOREBOOT_ON=0
+if [ -f .config ]; then
+  grep -q '^CONFIG_PACKAGE_luci-app-autoreboot=y' .config && AUTOREBOOT_ON=1
+else
+  for cf in "../config/${TARGET_CONFIG:-}" "../config-18.06/${TARGET_CONFIG:-}" "../config-hnat/${TARGET_CONFIG:-}"; do
+    [ -f "$cf" ] || continue
+    grep -q '^CONFIG_PACKAGE_luci-app-autoreboot=y' "$cf" && AUTOREBOOT_ON=1
+    break
+  done
+fi
+if [ "$AUTOREBOOT_ON" = "1" ]; then
   echo "==> [30] luci-app-autoreboot：注入 crontabs 占位 + cron 首启启用"
   mkdir -p files/etc/crontabs files/etc/uci-defaults
 

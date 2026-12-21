@@ -100,7 +100,7 @@ esac
 #     （p186.txt: base-files Depends ... ubi-utils；fstools Depends ... ubi-utils），
 #     强制 =n 会被 kconfig 拉回 =y，直接触发校验0 失败。想省这 70KB 得改 fstools/base-files
 #     的 Makefile，风险远大于收益。
-if echo "$TARGET_CONFIG" | grep -qiE 'a3004ns|k2p|wr1200js|zte_e8821'; then
+if echo "$TARGET_CONFIG" | grep -qiE 'a3004ns|k2p|wr1200js|zte_e8821|xiaomi_mi-router-4a-gigabit'; then
   echo "==> 16MB 机型（$TARGET_CONFIG）：追加共用瘦身项（conntrack ALG 助手）"
   FORCE_OFF="$FORCE_OFF \
 kmod-nf-nathelper-extra \
@@ -308,8 +308,11 @@ fi
 #   这里再压一遍，防止 DEFAULT_PACKAGES.tweak 的 block-mount 之类翻回来。
 #   DTS 里 led 节点的 trigger-sources = <&xhci_ehci_port1>, <&ehci_port2> 不受影响
 #   —— 那是静态 phandle 引用，DTC 只校验节点存在，不要求对应驱动编入。
-if echo "$TARGET_CONFIG" | grep -qiE 'wr1200js'; then
-  echo "==> WR1200JS：开源无线栈（mt7603 + mt76x2）强制 =y，mt7615 全家 + USB 链强制 =n"
+# 小米 4A 千兆版：MT7621A + 与 WR1200JS 同款双芯片（MT7603E 2.4G + MT7612E 5G，
+#   DEVICE_PACKAGES 同为 kmod-mt7603 + kmod-mt76x2），且**本机根本没有 USB 口** —— 无线/冲突/USB 剔除
+#   与 WR1200JS 完全一致，共用本段。
+if echo "$TARGET_CONFIG" | grep -qiE 'wr1200js|xiaomi_mi-router-4a-gigabit'; then
+  echo "==> ${TARGET_CONFIG%.config}：开源无线栈（mt7603 + mt76x2）强制 =y，mt7615 全家 + USB 链强制 =n"
   FORCE_ON="$FORCE_ON \
 kmod-mt7603 \
 kmod-mt76x2 \
@@ -449,7 +452,7 @@ done
 #                      硬件卸载路径缺此符号会退化，故两者必须同时为 y
 #   23.05 的 K2P 不进这里：它走 fw4 + 软件 flowtable，kmod-nf-flow 由 firewall4
 #   依赖的 kmod-nft-offload 自动带入；xt_FLOWOFFLOAD（iptables 靶）用不上，不必强塞。
-if { echo "$TARGET_CONFIG" | grep -qiE 'a3004ns|wr1200js'; } || [ "$IS_K2P_1806" = "1" ]; then
+if { echo "$TARGET_CONFIG" | grep -qiE 'a3004ns|wr1200js|xiaomi_mi-router-4a-gigabit'; } || [ "$IS_K2P_1806" = "1" ]; then
   for p in kmod-ipt-offload kmod-nf-flow; do
     sed -i "s/^CONFIG_PACKAGE_${p}=.*/CONFIG_PACKAGE_${p}=y/" .config
     grep -q "^CONFIG_PACKAGE_${p}=" .config || echo "CONFIG_PACKAGE_${p}=y" >> .config
@@ -581,8 +584,8 @@ fi
 #   ① 能开机没 wifi（kmod-mt7603 / kmod-mt76x2 被剃）
 #   ② mt7615 全家被 DEFAULT_PACKAGES 拉回（白占 ~1MB 且和 wpad-basic 抢 hostapd）
 #   ③ dropbear/opkg 没摘掉（用户明确不要，多占 ~160KB 安装）
-if echo "$TARGET_CONFIG" | grep -qiE 'wr1200js'; then
-  echo "--- [WR1200JS] 开源无线栈复核（必须 =y）---"
+if echo "$TARGET_CONFIG" | grep -qiE 'wr1200js|xiaomi_mi-router-4a-gigabit'; then
+  echo "--- [${TARGET_CONFIG%.config}] 开源无线栈复核（必须 =y）---"
   # 只查菜单可选项；kmod-mt76-core / kmod-mt76x2-common 是 HIDDEN:=1，
   # 由 +kmod-xxx 依赖自动 select，硬写 =y 不生效，不该当失败条件。
   MISSING=""
@@ -597,7 +600,7 @@ if echo "$TARGET_CONFIG" | grep -qiE 'wr1200js'; then
     echo "OK：kmod-mt7603 + kmod-mt76x2 + wpad-basic 齐备"
   fi
 
-  echo "--- [WR1200JS] mt7615 全家复核（必须未选中；本机没有该芯片）---"
+  echo "--- [${TARGET_CONFIG%.config}] mt7615 全家复核（必须未选中；本机没有该芯片）---"
   BADM=$(grep -E '^CONFIG_PACKAGE_(kmod-mt7615e|kmod-mt7615-firmware|kmod-mt7615d|luci-app-mtwifi)=[ym]$' .config || true)
   if [ -n "$BADM" ]; then
     echo "$BADM"
@@ -606,7 +609,7 @@ if echo "$TARGET_CONFIG" | grep -qiE 'wr1200js'; then
     echo "OK：mt7615 全家均未选中"
   fi
 
-  echo "--- [WR1200JS] USB / block-mount 复核（应全部未选中）---"
+  echo "--- [${TARGET_CONFIG%.config}] USB / block-mount 复核（应全部未选中）---"
   BADUSB=$(grep -E '^CONFIG_PACKAGE_(kmod-usb[^=]*|usbutils|usb-modeswitch|libusb[^=]*|block-mount)=[ym]$' .config || true)
   if [ -n "$BADUSB" ]; then
     echo "$BADUSB"
@@ -615,17 +618,22 @@ if echo "$TARGET_CONFIG" | grep -qiE 'wr1200js'; then
     echo "OK：USB 及 block-mount 全部未选中"
   fi
 
-  echo "--- [WR1200JS] dropbear / opkg 复核（用户要求不要，应未选中）---"
-  BADD=$(grep -E '^CONFIG_PACKAGE_(dropbear|opkg)=[ym]$' .config || true)
-  if [ -n "$BADD" ]; then
-    echo "$BADD"
-    echo "!! 警告：dropbear/opkg 仍在 —— 说明 patch-drop-opkg.py 未生效（查 diy-part2 第 [22] 段）"
-    echo "   只影响「无 SSH / 多占体积」的预期，不影响固件可启动"
+  if echo "$TARGET_CONFIG" | grep -qiE '^wr1200js\.config$'; then
+    echo "--- [WR1200JS] dropbear / opkg 复核（用户要求不要，应未选中）---"
+    BADD=$(grep -E '^CONFIG_PACKAGE_(dropbear|opkg)=[ym]$' .config || true)
+    if [ -n "$BADD" ]; then
+      echo "$BADD"
+      echo "!! 警告：dropbear/opkg 仍在 —— 说明 patch-drop-opkg.py 未生效（查 diy-part2 第 [22] 段）"
+      echo "   只影响「无 SSH / 多占体积」的预期，不影响固件可启动"
+    else
+      echo "OK：dropbear / opkg 均未选中"
+    fi
   else
-    echo "OK：dropbear / opkg 均未选中"
+    echo "--- [${TARGET_CONFIG%.config}] dropbear / opkg 复核（本机型保留，应 =y）---"
+    grep -E '^CONFIG_PACKAGE_(dropbear|opkg)=' .config || echo "（未出现在 .config）"
   fi
 
-  echo "--- [WR1200JS] PPPoE 复核（当主路由拨号用）---"
+  echo "--- [${TARGET_CONFIG%.config}] PPPoE 复核（当主路由拨号用）---"
   grep -E '^CONFIG_PACKAGE_(ppp|ppp-mod-pppoe)=' .config || echo "（未选中：本机将无法 PPPoE 拨号，只适合做 AP/旁路由）"
 fi
 
@@ -680,7 +688,7 @@ fi
 # 这里只做提示，不 exit 1 —— 真正致命的判断交给 CI 的「配置一致性校验 / 校验 D」。
 # ⚠️ Client 是 kconfig choice：一旦 NONE_Client 与 Libev_Client 同时 =y，
 #    解析时只有一个生效，另一个会触发 “out of sync”。
-if echo "$TARGET_CONFIG" | grep -qiE 'a3004ns|k2p|wr1200js|zte_e8821'; then
+if echo "$TARGET_CONFIG" | grep -qiE 'a3004ns|k2p|wr1200js|zte_e8821|xiaomi_mi-router-4a-gigabit'; then
   echo "--- ssr-plus 客户端选型复核（期望 Libev，ss 协议可用）---"
   grep -E '^CONFIG_PACKAGE_luci-app-ssr-plus_INCLUDE_Shadowsocks_(NONE|Libev)_Client=' .config || echo "（choice 尚未落盘）"
 
