@@ -531,37 +531,27 @@ jobs:
             echo "OK：WR1200JS 开源双芯片齐备（mt7603 + mt76x2），无 mt7615 / 无多余 wpad"
           fi
 
-          if echo "$CFG" | grep -qE '^xiaomi_mi-router-4a-gigabit\.config$'; then
-            # 小米 4A 千兆版反向校验：与 WR1200JS 同款开源双芯片（MT7603E 2.4G + MT7612E 5G），
-            # 上游 DEVICE_PACKAGES 就是 kmod-mt7603 + kmod-mt76x2。wpad 走 wpad-basic
-            # （diy-part2 [23] 已给设备块补 -wpad-openssl 摘掉默认的 wpad-openssl）。
-            # 少了任一 kmod 的后果都是「能开机、没 wifi」，编译不报错，必须硬卡。
-            MISS=""
-            for p in kmod-mt7603 kmod-mt76x2 kmod-mac80211 kmod-cfg80211 wpad-basic; do
-              grep -qE "^CONFIG_PACKAGE_${p}=y$" /tmp/resolved.config || MISS="$MISS $p"
-            done
-            if [ -n "$MISS" ]; then
-              echo "!! 失败：以下开源无线包在 kconfig 解析后不是 y："
-              for p in $MISS; do echo "   CONFIG_PACKAGE_${p}"; done
-              echo "!! 排查：config 里是否误写 =n；mt7621.mk 的 DEVICE_PACKAGES 是否被 diy-part2 第 [6/7/8] 段误剔"
-              exit 1
-            fi
-            BADM=$(grep -E '^CONFIG_PACKAGE_(kmod-mt7615e|kmod-mt7615-firmware|kmod-mt7615d|luci-app-mtwifi)=(y|m)$' /tmp/resolved.config || true)
-            if [ -n "$BADM" ]; then
-              echo "!! 失败：mt7615 相关包被选中（本机没有该芯片，多占约 1MB，且与 wpad-basic 抢 hostapd）："
-              echo "$BADM"
-              exit 1
-            fi
-            BADW=$(grep -E '^CONFIG_PACKAGE_(wpad-openssl|wpad-wolfssl|wpad|wpad-mini)=(y|m)$' /tmp/resolved.config || true)
-            if [ -n "$BADW" ]; then
-              echo "!! 失败：除 wpad-basic 之外还有别的 wpad 变体被选中（PROVIDES 冲突）："
-              echo "$BADW"
-              echo "!! 排查：target.mk 的 DEFAULT_PACKAGES += wpad-openssl 是否已被 diy-part2 第 [23] 段用 -wpad-openssl 排除"
-              exit 1
-            fi
-            echo "OK：小米 4A 千兆版开源双芯片齐备（mt7603 + mt76x2 + wpad-basic），无 mt7615 / 无多余 wpad"
+      - name: 配置一致性校验 ②（luci 依赖 / 客户端 / 机型无线栈 / 块大小）
+        env:
+          TARGET_CONFIG: ${{ matrix.config }}
+          # 与上一步同源：k2p.config 在 18.06 与 23.05 期望的无线栈相反，这里的分支判定必须一致
+          SOURCE_BRANCH: ${{ inputs.source_branch || env.REPO_BRANCH }}
+        run: |
+          cd openwrt
+          CFG="${{ matrix.config }}"
+          # 承接上一步的产物：.config（裁剪后）与 /tmp/resolved.config（kconfig 解析视图），不要重新生成
+          [ -f /tmp/resolved.config ] || { echo "!! 失败：缺少 /tmp/resolved.config（上一步没跑成？）"; exit 1; }
+          SRC_BRANCH="${{ inputs.source_branch || env.REPO_BRANCH }}"
+          IS_K2P_1806=0; IS_K2P_2305=0
+          if [ "${{ matrix.cfgdir }}" != "config-hnat" ]; then
+            case "$TARGET_CONFIG" in
+              k2p.config)
+                case "$SRC_BRANCH" in
+                  openwrt-18.06*|18.06-k*) IS_K2P_1806=1 ;;
+                  *) IS_K2P_2305=1 ;;
+                esac ;;
+            esac
           fi
-
           # ---- 校验 C：luci 硬依赖必须齐备（上次 Error 255 的直接原因）----
           for p in libiwinfo libiwinfo-lua libiwinfo-data; do
             if ! grep -qE "^CONFIG_PACKAGE_${p}=y$" .config; then
@@ -685,6 +675,44 @@ jobs:
           fi
 
           echo "OK：剔除项在 kconfig 解析后仍未选中，.config 与 make 的视图一致"
+
+      - name: 小米 4A 千兆版配置反向校验（无线栈/互斥）
+        env:
+          TARGET_CONFIG: ${{ matrix.config }}
+        run: |
+          if ! echo "$TARGET_CONFIG" | grep -qE '^xiaomi_mi-router-4a-gigabit\.config$'; then
+            echo "==> 非小米 4A 千兆版（$TARGET_CONFIG），跳过"
+            exit 0
+          fi
+          cd openwrt
+          RES=/tmp/resolved.config
+          [ -f "$RES" ] || { echo "!! 失败：缺少 $RES（上一步未生成？）"; exit 1; }
+          # 与 WR1200JS 同款开源双芯片（MT7603E 2.4G + MT7612E 5G），上游 DEVICE_PACKAGES
+          # 就是 kmod-mt7603 + kmod-mt76x2；wpad 走 wpad-basic（diy-part2 [23] 已给设备块
+          # 补 -wpad-openssl 摘掉 mt7621 默认的 wpad-openssl）。缺任一 kmod 会「能开机没 wifi」。
+          MISS=""
+          for p in kmod-mt7603 kmod-mt76x2 kmod-mac80211 kmod-cfg80211 wpad-basic; do
+            grep -qE "^CONFIG_PACKAGE_${p}=y$" "$RES" || MISS="$MISS $p"
+          done
+          if [ -n "$MISS" ]; then
+            echo "!! 失败：以下开源无线包在 kconfig 解析后不是 y："
+            for p in $MISS; do echo "   CONFIG_PACKAGE_${p}"; done
+            exit 1
+          fi
+          BADM=$(grep -E '^CONFIG_PACKAGE_(kmod-mt7615e|kmod-mt7615-firmware|kmod-mt7615d|luci-app-mtwifi)=(y|m)$' "$RES" || true)
+          if [ -n "$BADM" ]; then
+            echo "!! 失败：mt7615 相关包被选中（本机无此芯片，且会与 wpad-basic 抢 hostapd）："
+            echo "$BADM"
+            exit 1
+          fi
+          BADW=$(grep -E '^CONFIG_PACKAGE_(wpad-openssl|wpad-wolfssl|wpad|wpad-mini)=(y|m)$' "$RES" || true)
+          if [ -n "$BADW" ]; then
+            echo "!! 失败：除 wpad-basic 之外还有别的 wpad 变体被选中（PROVIDES 冲突）："
+            echo "$BADW"
+            echo "!! 排查：mt7621 target.mk 的 wpad-openssl 是否已被 diy-part2 [23] 的 -wpad-openssl 排除"
+            exit 1
+          fi
+          echo "OK：小米 4A 千兆版开源双芯片齐备（mt7603 + mt76x2 + wpad-basic），无 mt7615 / 无多余 wpad"
 
       - name: 诊断：dump 实际生效配置与已选大包
         run: |
@@ -945,6 +973,24 @@ jobs:
             fi
           fi
 
+      - name: manifest 校验 + 体积预算（16MB 小闪存机型）
+        if: steps.compile.outputs.status == 'success'
+        env:
+          TARGET_CONFIG: ${{ matrix.config }}
+          SOURCE_BRANCH: ${{ inputs.source_branch || env.REPO_BRANCH }}
+        run: |
+          # 承接上一步（硬件加速落地校验）之后执行：镜像与 manifest 都在 bin/targets 下
+          SRC_BRANCH="${{ inputs.source_branch || env.REPO_BRANCH }}"
+          IS_K2P_1806=0; IS_K2P_2305=0
+          if [ "${{ matrix.cfgdir }}" != "config-hnat" ]; then
+            case "$TARGET_CONFIG" in
+              k2p.config)
+                case "$SRC_BRANCH" in
+                  openwrt-18.06*|18.06-k*) IS_K2P_1806=1 ;;
+                  *) IS_K2P_2305=1 ;;
+                esac ;;
+            esac
+          fi
           cd openwrt/bin/targets/*/*
           # ── 包体积体检：只打印、不参与判定，给下一轮精准裁剪提供真实数据 ──
           #   ipk 是单包压缩包，和 squashfs 里的大小同量级但不相等（压缩算法不同）；
@@ -1015,26 +1061,6 @@ jobs:
               exit 1
             fi
           fi
-          if echo "${{ matrix.config }}" | grep -qE '^xiaomi_mi-router-4a-gigabit\.config$'; then
-            # 小米 4A 千兆版：开源双芯片 + wpad-basic + zram/bbr/irqbalance + ngrokc + 定时重启
-            # 必须真的进镜像；互斥项（其它 wpad 变体 / mt7615 全家 / frpc）必须不在。
-            for p in kmod-mt7603 kmod-mt76x2 wpad-basic kmod-zram kmod-tcp-bbr \
-                     irqbalance luci-app-ngrokc ngrokc luci-app-autoreboot; do
-              grep -q "^$p " "$MAN" || MISSING="$MISSING $p"
-            done
-            BADM=""
-            for p in wpad-openssl wpad-mini wpad-basic-openssl wpad-basic-wolfssl \
-                     kmod-mt7615e kmod-mt7615-firmware kmod-mt7615d luci-app-mtwifi \
-                     frpc luci-app-frpc; do
-              grep -q "^$p " "$MAN" && BADM="$BADM $p"
-            done
-            if [ -n "$BADM" ]; then
-              echo "!! 失败：小米 4A 千兆版 manifest 里出现了本该排除的包:$BADM"
-              echo "   排查：wpad 只能留 wpad-basic（diy-part2 [23] 的 -wpad-openssl 是否生效）；"
-              echo "         本机无 MT7615 芯片；frpc 未在配置中启用。"
-              exit 1
-            fi
-          fi
           if echo "${{ matrix.config }}" | grep -qE '^zte_e8821\.config$'; then
             # E8821：ath10k-ct(smallbuffers) + qca988x 固件 + ath9k + 5 口交换机 + zram + 定时重启
             # 「没进镜像」时固件照样开机：界面在、菜单能点，只是没 5G 信号 / 网口不通，
@@ -1043,6 +1069,29 @@ jobs:
                      wpad-basic-openssl swconfig luci-app-autoreboot kmod-zram; do
               grep -q "^$p " "$MAN" || MISSING="$MISSING $p"
             done
+          fi
+          if echo "${{ matrix.config }}" | grep -qE '^xiaomi_mi-router-4a-gigabit\.config$'; then
+            # 小米 4A 千兆版：MT7603E(2.4G) + MT7612E(5G) 两颗开源芯片，靠 kmod-mt7603 + kmod-mt76x2
+            # 承载（与 WR1200JS 同款），另有 zram/bbr/irqbalance 与 ngrokc/autoreboot。
+            # 这些包「没进镜像」时固件照样能开机：界面在、菜单能点，只是没信号 / 不能反代，
+            # 属于最难发现的假成功，必须用 manifest 硬卡。
+            for p in kmod-mt7603 kmod-mt76x2 kmod-mac80211 kmod-cfg80211 wpad-basic \
+                     kmod-zram kmod-tcp-bbr irqbalance luci-app-autoreboot \
+                     luci-app-ngrokc ngrokc; do
+              grep -q "^$p " "$MAN" || MISSING="$MISSING $p"
+            done
+            # 互斥/超预算项必须不在：wpad 只能留 wpad-basic（mt7621 默认的 wpad-openssl 由
+            # diy-part2 [23] 用 -wpad-openssl 摘掉），mt7615 全家本机无芯片，frpc 关掉省体积。
+            for p in wpad-openssl wpad-wolfssl wpad-basic-openssl wpad-basic-mbedtls \
+                     wpad-basic-wolfssl wpad-mini kmod-mt7615e kmod-mt7615-firmware \
+                     kmod-mt7615d kmod-mt7615-common luci-app-mtwifi frpc luci-app-frpc; do
+              if grep -q "^$p " "$MAN"; then
+                echo "!! 失败：小米 4A 千兆版 manifest 里出现了本该排除的包：$p"
+                echo "   排查：wpad 只能留 wpad-basic；mt7615 全家本机无对应芯片；frpc 按体积关闭。"
+                exit 1
+              fi
+            done
+            echo "OK：小米 4A 千兆版 manifest 齐全（mt7603 + mt76x2 + wpad-basic + zram/bbr/irqbalance + ngrokc + autoreboot）"
           fi
           if echo "${{ matrix.config }}" | grep -qE '^friendlyarm_nanopi-r2s\.config$'; then
             # R2S：USB 网口必须是 Realtek 官方 2.20.1（-vendor），内核树内那个必须不在。
