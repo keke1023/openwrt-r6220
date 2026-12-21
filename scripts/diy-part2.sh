@@ -825,18 +825,24 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# [16c] xray 每连接缓冲瘦身（policy.levels[0].bufferSize 512KB → 16KB）
+# [16c] xray 每连接缓冲瘦身（policy.levels[0].bufferSize 512KB → 16KB；18.06 K2P 保守 4KB）
 #   背景：xray 默认每个连接预留 512KB 读缓冲（policy.levels[0].bufferSize=512），
 #   20 个并发连接 ≈ 10MB RSS —— 在 128MB 内存机型上是比版本差异更大的内存项。
 #   改法（落 ssr-plus 配置生成层 gen_config.lua，符合"只改脚本不整包"策略）：
-#     - bufferSize 512→16：每连接缓冲从 512KB 降到 16KB，RSS 大降且留足吞吐余量；
-#     - connIdle 保持默认 300：避免 2 分钟不断流的长连接（SSH/WS/游戏心跳）被误断；
+#     - bufferSize：开源 mt76 机型（wr1200js / 小米4A千兆 / 23.05 K2P mt7615e / ezviz /
+#         zte_e8821）512→16（每连接缓冲 512KB→16KB，RSS 大降且留足吞吐余量）；
+#         **18.06 K2P（闭源 mt7615d / mt_wifi）维持 512→4**：实测该驱动另吃 ~20MB
+#         不可回收 slab，MemAvailable 仅 17~20MB，先保守、待实测确认余量后再放开；
+#     - connIdle：开源 mt76 机型保持默认 300（避免 SSH/WS/游戏心跳等长连接被误断）；
+#         18.06 K2P 维持 120（更快回收空闲连接，省得很紧的余量）；
 #     - handshake 4 / uplinkOnly 2 / downlinkOnly 5：维持默认或更紧。
 #   代价：吞吐略降（CPU 换内存），家用无感；mux/多连接场景收益最大。
 #   兼容性：helloworld master 与 pin 的 a201839 两个版本的 gen_config.lua 均
 #   含 "local Xray = {" 且均无 policy 字段（2026-11-04 逐一核实），注入点稳定。
 #   兜底：已含 bufferSize 则跳过（幂等）；找不到锚点则报错退出，绝不瞎写。
-#   门控机型：128MB 内存 + 跑 xray 的机型（ezviz / k2p / wr1200js / 小米4A千兆）。
+#   门控机型：128MB 内存 + 跑 xray 的机型（ezviz / k2p / wr1200js / 小米4A千兆 / zte_e8821）。
+#   分支分叉：k2p.config 由 IS_K2P_1806 判定（SOURCE_BRANCH=openwrt-18.06* → 4KB/120s；
+#   23.05 → 16KB/300s），同一 config 名不会串。
 # ---------------------------------------------------------------------------
 if echo "${TARGET_CONFIG:-}" | grep -qE '^(ezviz_cs-w3-wd1200g|k2p|wr1200js|zte_e8821|xiaomi_mi-router-4a-gigabit)\.config$'; then
   echo "==> [16c] ${TARGET_CONFIG%%.config}：注入 xray bufferSize 内存瘦身"
@@ -844,9 +850,18 @@ if echo "${TARGET_CONFIG:-}" | grep -qE '^(ezviz_cs-w3-wd1200g|k2p|wr1200js|zte_
   if [ ! -f "$GEN" ]; then
     echo "  !! 错误：找不到 $GEN（helloworld clone/pin 失败？）"; exit 1
   fi
-  python3 - "$GEN" <<'PYEOF'
+  # 分支差异化：18.06 K2P 闭源 mt7615d（mt_wifi）不可回收 slab 大、余量紧，暂维持 4KB/120s；
+  # 其余（含 23.05 K2P 开源 mt7615e）跟随 16KB/300s。
+  if [ "$IS_K2P_1806" = "1" ]; then
+    XRAY_BUF=4; XRAY_IDLE=120
+    echo "  分支策略：18.06 K2P（闭源 mt7615d，内存余量紧）→ bufferSize=4KB connIdle=120s（保守，待实测后再放开）"
+  else
+    XRAY_BUF=16; XRAY_IDLE=300
+    echo "  分支策略：开源 mt76 机型（含 23.05 K2P mt7615e）→ bufferSize=16KB connIdle=300s"
+  fi
+  python3 - "$GEN" "$XRAY_BUF" "$XRAY_IDLE" <<'PYEOF'
 import sys
-p = sys.argv[1]
+p, buf, idle = sys.argv[1], sys.argv[2], sys.argv[3]
 s = open(p, encoding="utf-8").read()
 if "bufferSize" in s:
     print("  gen_config.lua 已含 bufferSize，跳过注入")
@@ -856,21 +871,21 @@ if s.count(anchor) != 1:
     print("  !! 错误：锚点 'local Xray = {' 出现 %d 次（预期 1），放弃写入" % s.count(anchor))
     sys.exit(1)
 policy = """local Xray = {
-	-- 内存保险（r6220 云编译 [16c] 注入）：每连接缓冲 512KB→16KB，空闲连接保持默认 300s
+	-- 内存保险（r6220 云编译 [16c] 注入）：每连接缓冲 512KB→%sKB，空闲连接 %ss
 	policy = {
 		levels = {
 			["0"] = {
 				handshake = 4,
-				connIdle = 300,
+				connIdle = %s,
 				uplinkOnly = 2,
 				downlinkOnly = 5,
-				bufferSize = 16
+				bufferSize = %s
 			}
 		}
-	},"""
+	},""" % (buf, idle, idle, buf)
 s2 = s.replace(anchor, policy, 1)
 open(p, "w", encoding="utf-8").write(s2)
-print("  patched %s: policy.levels[0].bufferSize=16 connIdle=300" % p)
+print("  patched %s: policy.levels[0].bufferSize=%s connIdle=%s" % (p, buf, idle))
 PYEOF
   [ $? -ne 0 ] && { echo "  !! 错误：gen_config.lua 补丁失败"; exit 1; }
   grep -n -A 3 "bufferSize" "$GEN" | head -12 | sed 's/^/     /'
