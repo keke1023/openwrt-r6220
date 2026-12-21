@@ -2140,3 +2140,129 @@ UCIEOF
 else
   echo "==> [30] 未选 luci-app-autoreboot（TARGET_CONFIG='${TARGET_CONFIG:-}'），跳过 cron 修复"
 fi
+
+# ===========================================================================
+# [31] 小米 4A 千兆版：DTS 分区改为 Breed 布局 + IMAGE_SIZE 对齐
+# ---------------------------------------------------------------------------
+# 背景：上游 mt7621_xiaomi_mi-router-4a-gigabit.dts 只 include 共享的
+#   mt7621_xiaomi_mi-router-4a-3g-v2.dtsi，里面是**原厂固件**分区表：
+#     factory@0x50000、crash@0x60000、cfg_bak@0x70000、overlay@0x80000(1M)，
+#     firmware@0x180000（0xe80000 = 14848K），中间还夹着 Bdata@0x40000。
+#   刷了 Breed 的机器实际是标准 16MB Breed 分区表：
+#     u-boot@0x0(0x30000) | u-boot-env@0x30000(0x10000)
+#     factory(eeprom)@0x40000(0x10000) | firmware@0x50000(0xfb0000 = 16064K)
+#   两者对不上：DTS 会在 0x50000 找 factory（实际是固件区）→ eeprom 读不到、
+#   校准/MAC 全错（无线异常），而 Breed 把固件写到 0x50000 后内核却按 0x180000
+#   找 rootfs → 直接起不来。
+# 做法：
+#   1) 用 scripts/mt7621_xiaomi_mi-router-4a-gigabit_breed.dts 整体覆盖 gigabit 的
+#      DTS（自带完整节点、不再 include 共享 dtsi，3G v2 不受影响）；
+#   2) mt7621.mk 设备块 IMAGE_SIZE 14848k -> 16064k（= 0xfb0000/1024），与分区一致，
+#      同时 check-size 上限放宽到实际可用的 16064K（overlay 余量相应变大）。
+# 幂等：dts 直接 cp 覆盖；mk 里已含 16064k 则跳过，失败则 exit 1。
+# ===========================================================================
+if echo "${TARGET_CONFIG:-}" | grep -qE '^xiaomi_mi-router-4a-gigabit\.config$'; then
+  echo "==> [31] 小米 4A 千兆版：DTS 分区改为 Breed 布局（factory@0x40000 / firmware@0x50000 0xfb0000）"
+  DTS_DST="target/linux/ramips/dts/mt7621_xiaomi_mi-router-4a-gigabit.dts"
+  DTS_SRC="$(dirname "$0")/mt7621_xiaomi_mi-router-4a-gigabit_breed.dts"
+  MK="target/linux/ramips/image/mt7621.mk"
+  [ -f "$DTS_SRC" ] || { echo "  !! 错误：缺少 DTS 源文件 $DTS_SRC"; exit 1; }
+  [ -f "$DTS_DST" ] || { echo "  !! 错误：找不到目标 DTS $DTS_DST（上游 dts 目录结构变了？）"; exit 1; }
+  cp "$DTS_SRC" "$DTS_DST"
+
+  # 分区表复核：新布局必须在，原厂旧分区必须全部消失
+  for pat in \
+    'reg = <0x0 0x30000>;' \
+    'partition@30000' \
+    'factory: partition@40000' \
+    'reg = <0x40000 0x10000>;' \
+    'firmware: partition@50000' \
+    'reg = <0x50000 0xfb0000>;' \
+    'mediatek,mtd-eeprom = <&factory 0x8000>;' \
+    'mediatek,mtd-eeprom = <&factory 0x0000>;' \
+    'macaddr_factory_e000' \
+    'macaddr_factory_e006'; do
+    grep -qF "$pat" "$DTS_DST" || { echo "  !! 错误：$DTS_DST 缺少 '$pat'"; exit 1; }
+  done
+  for badpat in 'partition@180000' 'reg = <0x180000' 'reg = <0xe80000' 'label = "Bdata"' 'label = "crash"' 'label = "cfg_bak"' 'label = "overlay"'; do
+    if grep -qF "$badpat" "$DTS_DST"; then
+      echo "  !! 错误：$DTS_DST 仍残留原厂旧分区内容 '$badpat'"; exit 1
+    fi
+  done
+  # 分区必须首尾相接、恰好铺满 16MB（0x1000000）：防止 size 算错把固件写穿
+  python3 - "$DTS_DST" <<'PYEOF'
+import re, sys
+p = sys.argv[1]
+s = open(p, encoding="utf-8").read()
+# 只解析 flash 节点里的 partitions 块，避免别处的同名片段干扰
+m = re.search(r'partitions\s*\{(.*?)\n\t\t\};', s, re.S)
+if not m:
+    print("  !! 错误：没找到 flash 的 partitions 节点"); sys.exit(1)
+parts = re.findall(r'partition@([0-9a-fA-F]+)\s*\{(.*?)\};', m.group(1), re.S)
+if not parts:
+    print("  !! 错误：没解析到任何 partition@ 节点"); sys.exit(1)
+layout = []
+for addr, body in parts:
+    r = re.search(r'reg\s*=\s*<\s*0x([0-9a-fA-F]+)\s+0x([0-9a-fA-F]+)\s*>', body)
+    if not r:
+        print("  !! 错误：partition@%s 缺 reg" % addr); sys.exit(1)
+    a, sz = int(r.group(1), 16), int(r.group(2), 16)
+    if a != int(addr, 16):
+        print("  !! 错误：partition@%s 与 reg 起始 0x%x 不一致" % (addr, a)); sys.exit(1)
+    lab = re.search(r'label\s*=\s*"([^"]+)"', body)
+    layout.append((a, sz, lab.group(1) if lab else "?"))
+layout.sort()
+# 期望布局（Breed）
+want = [(0x0, 0x30000, "u-boot"), (0x30000, 0x10000, "u-boot-env"),
+        (0x40000, 0x10000, "factory"), (0x50000, 0xfb0000, "firmware")]
+if layout != want:
+    print("  !! 错误：分区布局与 Breed 期望不符：")
+    for a, sz, lab in layout:
+        print("     %-12s @0x%06x +0x%x" % (lab, a, sz))
+    sys.exit(1)
+cur = 0
+for a, sz, lab in layout:
+    if a != cur:
+        print("  !! 错误：分区 %s 起始 0x%x != 上一区末尾 0x%x" % (lab, a, cur)); sys.exit(1)
+    cur = a + sz
+if cur != 0x1000000:
+    print("  !! 错误：分区总和 0x%x != 16MB(0x1000000)" % cur); sys.exit(1)
+print("  DTS 分区自检 OK：" + " | ".join("%s@0x%x+0x%x" % (lab, a, sz) for a, sz, lab in layout))
+PYEOF
+  [ $? -ne 0 ] && { echo "  !! 错误：DTS 分区表自检失败"; exit 1; }
+
+  if [ -f "$MK" ]; then
+    python3 - "$MK" <<'PYEOF'
+import sys
+p = sys.argv[1]
+s = open(p, encoding="utf-8").read()
+key = "define Device/xiaomi_mi-router-4a-gigabit\n"
+i = s.find(key)
+if i < 0:
+    print("  !! 错误：%s 找不到 %s 块" % (p, key.strip())); sys.exit(1)
+j = s.find("\nendef", i)
+if j < 0:
+    print("  !! 错误：%s 块未闭合" % key.strip()); sys.exit(1)
+block = s[i:j]
+if "IMAGE_SIZE := 16064k" in block:
+    print("  mt7621.mk：xiaomi IMAGE_SIZE 已是 16064k，跳过（幂等）")
+    sys.exit(0)
+if "IMAGE_SIZE := 14848k" not in block:
+    print("  !! 错误：mt7621.mk 的 %s 块里既不是 14848k 也不是 16064k，无法自动改" % key.strip()); sys.exit(1)
+newblock = block.replace("IMAGE_SIZE := 14848k", "IMAGE_SIZE := 16064k", 1)
+s2 = s[:i] + newblock + s[j:]
+if s.count("IMAGE_SIZE := 14848k") != s2.count("IMAGE_SIZE := 14848k") + 1:
+    print("  !! 错误：IMAGE_SIZE 替换次数异常，放弃写入"); sys.exit(1)
+open(p, "w", encoding="utf-8").write(s2)
+print("  patched %s: xiaomi_mi-router-4a-gigabit IMAGE_SIZE 14848k -> 16064k（= 0xfb0000，与 firmware 分区对齐）" % p)
+PYEOF
+    [ $? -ne 0 ] && { echo "  !! 错误：mt7621.mk IMAGE_SIZE 调整失败"; exit 1; }
+    grep -n -A 7 'define Device/xiaomi_mi-router-4a-gigabit' "$MK" | sed 's/^/     /'
+  else
+    echo "  !! 错误：找不到 $MK"
+    exit 1
+  fi
+  echo "  [31] 完成：DTS 已覆盖（共享 dtsi 不动，3G v2 不受影响），Breed 布局 factory@0x40000 / firmware@0x50000+0xfb0000"
+else
+  echo "==> [31] 非 小米 4A 千兆版（TARGET_CONFIG='${TARGET_CONFIG:-}'），跳过分区调整"
+fi

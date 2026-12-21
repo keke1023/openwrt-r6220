@@ -682,7 +682,7 @@ jobs:
 
           echo "OK：剔除项在 kconfig 解析后仍未选中，.config 与 make 的视图一致"
 
-      - name: 小米 4A 千兆版配置反向校验（无线栈/互斥）
+      - name: 小米 4A 千兆版配置反向校验（无线栈/互斥/分区）
         env:
           TARGET_CONFIG: ${{ matrix.config }}
         run: |
@@ -693,6 +693,35 @@ jobs:
           cd openwrt
           RES=/tmp/resolved.config
           [ -f "$RES" ] || { echo "!! 失败：缺少 $RES（上一步未生成？）"; exit 1; }
+          # ── DTS 分区（diy-part2 [31]）：刷 Breed 的机器必须是 0x40000 eeprom + 0x50000 firmware ──
+          DTS="target/linux/ramips/dts/mt7621_xiaomi_mi-router-4a-gigabit.dts"
+          [ -f "$DTS" ] || { echo "!! 失败：缺 $DTS"; exit 1; }
+          for pat in 'factory: partition@40000' 'reg = <0x40000 0x10000>;' \
+                     'firmware: partition@50000' 'reg = <0x50000 0xfb0000>;'; do
+            if ! grep -qF "$pat" "$DTS"; then
+              echo "!! 失败：小米 4A 千兆版 DTS 分区不对，缺少 '$pat'（diy-part2 [31] 没生效？）"
+              exit 1
+            fi
+          done
+          for bad in 'partition@180000' 'reg = <0x180000' 'reg = <0xe80000' \
+                     'label = "Bdata"' 'label = "crash"' 'label = "cfg_bak"' 'label = "overlay"'; do
+            if grep -qF "$bad" "$DTS"; then
+              echo "!! 失败：小米 4A 千兆版 DTS 仍残留原厂分区 '$bad'（应已切到 Breed 布局）"
+              exit 1
+            fi
+          done
+          if ! sed -n '/define Device\/xiaomi_mi-router-4a-gigabit/,/^endef/p' target/linux/ramips/image/mt7621.mk \
+               | grep -q 'IMAGE_SIZE := 16064k'; then
+            echo "!! 失败：mt7621.mk 的 xiaomi 块 IMAGE_SIZE 不是 16064k（diy-part2 [31] 没生效？）"
+            exit 1
+          fi
+          # 共享 dtsi 必须保持原样（改了会误伤 3G v2）
+          DTSI="target/linux/ramips/dts/mt7621_xiaomi_mi-router-4a-3g-v2.dtsi"
+          if ! grep -q 'firmware: partition@180000' "$DTSI"; then
+            echo "!! 失败：共享 dtsi 被改动了（会误伤 3G v2）：$DTSI"
+            exit 1
+          fi
+          echo "OK：小米 4A 千兆版 DTS 已切到 Breed 布局（factory@0x40000 / firmware@0x50000+0xfb0000 = 16064k），共享 dtsi 未动"
           # 与 WR1200JS 同款开源双芯片（MT7603E 2.4G + MT7612E 5G），上游 DEVICE_PACKAGES
           # 就是 kmod-mt7603 + kmod-mt76x2；wpad 走 wpad-basic（diy-part2 [23] 已给设备块
           # 补 -wpad-openssl 摘掉 mt7621 默认的 wpad-openssl）。缺任一 kmod 会「能开机没 wifi」。
@@ -1148,8 +1177,9 @@ jobs:
           #                            弃用原厂 permanent_config 换回 320k）
           #     zte_e8821    = 16000k（diy-part2 第25段注入的设备定义；
           #                            DTS firmware = reg <0x50000 0xfa0000>，art 在 0xff0000）
-          #     xiaomi_mi-router-4a-gigabit = 14848k（上游 mt7621_xiaomi_mi-router-4a-3g-v2.dtsi：
-          #                            firmware = reg <0x180000 0xe80000>；前面是原厂各小分区）
+          #     xiaomi_mi-router-4a-gigabit = 16064k（diy-part2 [31] 覆盖 DTS 为 Breed 布局：
+          #                            factory@0x40000，firmware = reg <0x50000 0xfb0000>；
+          #                            原上游原厂布局是 0x180000/0xe80000 = 14848k）
           if echo "${{ matrix.config }}" | grep -qE '^(a3004ns-dual|k2p|wr1200js|zte_e8821|xiaomi_mi-router-4a-gigabit)\.config$'; then
             SYS=$(ls -1 *squashfs-sysupgrade.bin 2>/dev/null | head -1)
             [ -z "$SYS" ] && { echo "!! 未找到 squashfs-sysupgrade 镜像"; exit 1; }
@@ -1157,7 +1187,7 @@ jobs:
             if echo "${{ matrix.config }}" | grep -qE '^(k2p|wr1200js)\.config$'; then
               LIMIT=$((16064*1024)); LIMITK=16064
             elif echo "${{ matrix.config }}" | grep -qE '^xiaomi_mi-router-4a-gigabit\.config$'; then
-              LIMIT=$((14848*1024)); LIMITK=14848
+              LIMIT=$((16064*1024)); LIMITK=16064
             elif echo "${{ matrix.config }}" | grep -qE '^zte_e8821\.config$'; then
               LIMIT=$((16000*1024)); LIMITK=16000
             else

@@ -118,8 +118,8 @@ echo "==> helloworld 已就绪，luci-app-ssr-plus 来自：package/helloworld/l
 #       ~7.5MiB）在 16000k 分区里连 1MiB overlay 都留不出来。
 #   xiaomi_mi-router-4a-gigabit.config —— 小米路由器 4A 千兆版（ramips/mt7621，
 #       16MB SPI NOR / 128MB DDR3，MT7603E 2.4G + MT7612E 5G 双开源 mt76 芯片）。
-#       firmware 分区只有 0xe80000 = 14848k，比 K2P/WR1200JS 还小 1.2MiB，
-#       不 pin 到 xray v1.8.24 必爆；走与 wr1200js 同一套 pin + 精简补丁。
+#       16MB 闪存档（diy-part2 [31] 改 Breed 布局后 firmware 0x50000+0xfb0000 = 16064k，
+#       与 K2P/WR1200JS 同档）；仍走同一套 pin(a201839 / xray v1.8.24) + 精简补丁。
 # ⚠️ 这里必须写精确名：早期写成 *k2p*，会把 23.05 的 phicomm_k2p-32m.config（32MB，
 #    本来该走 master 最新 xray）一起 pin 到 a201839 + 旧 xray，属于误伤。
 SMALL_FLASH_PATTERNS="a3004ns-dual.config k2p.config ezviz_cs-w3-wd1200g.config wr1200js.config zte_e8821.config xiaomi_mi-router-4a-gigabit.config"
