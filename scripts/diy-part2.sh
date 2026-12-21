@@ -825,12 +825,12 @@ else
 fi
 
 # ---------------------------------------------------------------------------
-# [16c] xray 每连接缓冲瘦身（policy.levels[0].bufferSize 512KB → 4KB）
+# [16c] xray 每连接缓冲瘦身（policy.levels[0].bufferSize 512KB → 16KB）
 #   背景：xray 默认每个连接预留 512KB 读缓冲（policy.levels[0].bufferSize=512），
 #   20 个并发连接 ≈ 10MB RSS —— 在 128MB 内存机型上是比版本差异更大的内存项。
 #   改法（落 ssr-plus 配置生成层 gen_config.lua，符合"只改脚本不整包"策略）：
-#     - bufferSize 512→4：每连接缓冲从 512KB 降到 4KB，RSS 直降；
-#     - connIdle 300→120：空闲连接更快回收（家用场景 120s 足够）；
+#     - bufferSize 512→16：每连接缓冲从 512KB 降到 16KB，RSS 大降且留足吞吐余量；
+#     - connIdle 保持默认 300：避免 2 分钟不断流的长连接（SSH/WS/游戏心跳）被误断；
 #     - handshake 4 / uplinkOnly 2 / downlinkOnly 5：维持默认或更紧。
 #   代价：吞吐略降（CPU 换内存），家用无感；mux/多连接场景收益最大。
 #   兼容性：helloworld master 与 pin 的 a201839 两个版本的 gen_config.lua 均
@@ -856,21 +856,21 @@ if s.count(anchor) != 1:
     print("  !! 错误：锚点 'local Xray = {' 出现 %d 次（预期 1），放弃写入" % s.count(anchor))
     sys.exit(1)
 policy = """local Xray = {
-	-- 内存保险（r6220 云编译 [16c] 注入）：每连接缓冲 512KB→4KB，空闲连接 300s→120s
+	-- 内存保险（r6220 云编译 [16c] 注入）：每连接缓冲 512KB→16KB，空闲连接保持默认 300s
 	policy = {
 		levels = {
 			["0"] = {
 				handshake = 4,
-				connIdle = 120,
+				connIdle = 300,
 				uplinkOnly = 2,
 				downlinkOnly = 5,
-				bufferSize = 4
+				bufferSize = 16
 			}
 		}
 	},"""
 s2 = s.replace(anchor, policy, 1)
 open(p, "w", encoding="utf-8").write(s2)
-print("  patched %s: policy.levels[0].bufferSize=4 connIdle=120" % p)
+print("  patched %s: policy.levels[0].bufferSize=16 connIdle=300" % p)
 PYEOF
   [ $? -ne 0 ] && { echo "  !! 错误：gen_config.lua 补丁失败"; exit 1; }
   grep -n -A 3 "bufferSize" "$GEN" | head -12 | sed 's/^/     /'
