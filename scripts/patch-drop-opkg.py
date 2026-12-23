@@ -43,8 +43,10 @@ def patch(src, pkgs):
     in_block = False
 
     for ln in lines:
-        # DEFAULT_PACKAGES:= 后面直接跟反斜杠续行的起始
-        if re.match(r"^\s*DEFAULT_PACKAGES\s*:?=\s*\\\s*$", ln):
+        # DEFAULT_PACKAGES:= / DEFAULT_PACKAGES.tweak:= 等，后面直接跟反斜杠续行的起始
+        # （23.05 的 immortalwrt 把 luci 元包、luci-app-opkg、luci-lib-ipkg 放在
+        #   DEFAULT_PACKAGES.tweak 里，只认主块摘不掉它们）
+        if re.match(r"^\s*DEFAULT_PACKAGES(?:\.[A-Za-z0-9_]+)?\s*:?=\s*\\\s*$", ln):
             in_block = True
             out.append(ln)
             continue
@@ -100,7 +102,7 @@ def main():
                 print("!! 错误：第 %d 行出现悬空续行反斜杠" % (i + 1), file=sys.stderr)
                 return 1
 
-    with open(path, "w", encoding="utf-8", errors="surrogateescape") as f:
+    with open(path, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as f:
         f.write(new)
 
     print("==> 已从 %s 的 DEFAULT_PACKAGES 摘除：%s（%d 处）"
@@ -108,14 +110,14 @@ def main():
     # 回显改后的块，便于在 CI 日志里核对
     in_block = False
     for ln in new.split("\n"):
-        if re.match(r"^\s*DEFAULT_PACKAGES\s*:?=\s*\\\s*$", ln):
+        if re.match(r"^\s*DEFAULT_PACKAGES(?:\.[A-Za-z0-9_]+)?\s*:?=\s*\\\s*$", ln):
             in_block = True
             print("     " + ln.strip())
             continue
         if in_block:
             print("     " + ln.strip())
             if not ln.rstrip().endswith("\\"):
-                break
+                in_block = False
     return 0
 
 

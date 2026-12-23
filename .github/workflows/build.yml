@@ -604,6 +604,26 @@ jobs:
             echo "OK：ss 客户端（libev）已选中，ss-local/ss-redir 依赖链完整"
           fi
 
+          # ---- 校验 D-2：23.05 K2P 全摘 dropbear/opkg（2026-12-23 用户决定）----
+          # 23.05 的 include/target.mk 把 luci 元包 / luci-app-opkg 放进 DEFAULT_PACKAGES.tweak，
+          # 且 luci 元包硬依赖 luci-app-opkg、后者硬依赖 opkg。所以除了从 target.mk 摘除，
+          # config 还必须改用 luci-light（不含 opkg 的轻量集合）。这里用 kconfig 解析后的
+          # 视图硬校验，防「默认 y 翻回」「被依赖拉回」这类静默失败。
+          if [ "$IS_K2P_2305" = "1" ]; then
+            grep -qE '^CONFIG_PACKAGE_luci-light=y$' /tmp/resolved.config \
+              || { echo "!! 失败：23.05 K2P 期望 luci-light=y（不能选 luci 元包：它依赖 luci-app-opkg→opkg）"; exit 1; }
+            grep -qE '^CONFIG_PACKAGE_luci-lib-ipkg=y$' /tmp/resolved.config \
+              || { echo "!! 失败：luci-lib-ipkg 不在 —— ssr-plus subscribe.lua 开头 require \"luci.model.ipkg\"，订阅会报错"; exit 1; }
+            BADD=$(grep -E '^CONFIG_PACKAGE_(dropbear|opkg|luci-app-opkg|luci)=[ym]$' /tmp/resolved.config || true)
+            if [ -n "$BADD" ]; then
+              echo "!! 失败：23.05 K2P 要求全摘 dropbear/opkg/luci-app-opkg/luci，但解析后仍有："
+              echo "$BADD"
+              echo "   排查：diy-part2 [22] 段是否调用 patch-drop-opkg.py；include/target.mk 的"
+              echo "         DEFAULT_PACKAGES 与 DEFAULT_PACKAGES.tweak 两块是否都被摘到"
+              exit 1
+            fi
+            echo "OK：23.05 K2P 管理面 = luci-light + luci-lib-ipkg，无 dropbear / opkg / luci 元包"
+          fi
 
           # ---- 校验 N-1：核心包必须被 kconfig 真正选中 ----
           # 2026-11-01：kconfig 遇 recursive dependency 会**静默丢弃** symbol，
@@ -1095,18 +1115,20 @@ jobs:
             # iptables-nft、fw3(firewall) 必须不在。
             for p in kmod-mt7615e kmod-mt7615-firmware wpad-basic-openssl \
                      iptables-zz-legacy ipset firewall4 dnsmasq-full \
-                     luci-app-autoreboot; do
+                     luci-app-autoreboot luci-light luci-lib-ipkg; do
               grep -q "^$p " "$MAN" || MISSING="$MISSING $p"
             done
             BADM=""
             for p in kmod-mt7615d mt_wifi luci-app-mtwifi wpad-openssl wpad-basic \
-                     wpad-basic-mbedtls wpad-basic-wolfssl iptables-nft firewall frpc; do
+                     wpad-basic-mbedtls wpad-basic-wolfssl iptables-nft firewall frpc \
+                     dropbear opkg luci-app-opkg luci; do
               grep -q "^$p " "$MAN" && BADM="$BADM $p"
             done
             if [ -n "$BADM" ]; then
               echo "!! 失败：23.05 K2P manifest 里出现了本该排除的包:$BADM"
               echo "   排查：iptables-nft/fw3 与 -zz-legacy/fw4 互斥；wpad 只能留 wpad-basic-openssl；"
-              echo "         frpc 已按用户要求关闭（16MB 放不下）；闭源 dt/mtwifi 只在 18.06 线。"
+              echo "         frpc 已按用户要求关闭（16MB 放不下）；闭源 dt/mtwifi 只在 18.06 线；"
+              echo "         dropbear/opkg/luci-app-opkg/luci 已按用户要求全摘（见 diy-part2 [22]）。"
               exit 1
             fi
           fi

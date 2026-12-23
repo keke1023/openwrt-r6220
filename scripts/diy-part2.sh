@@ -1433,8 +1433,31 @@ elif echo "${TARGET_CONFIG:-}" | grep -qE '^wr1200js\.config$'; then
   else
     echo "  !! 警告：缺少 $DROP_OPKG_PY，opkg/dropbear 将保留（多占约 160 KiB 安装）"
   fi
+elif [ "$IS_K2P_2305" = "1" ]; then
+  # 23.05 K2P：用户明确要求全摘 dropbear + opkg（2026-12-23）。
+  # 23.05 的 immortalwrt 在 include/target.mk 里把默认包分两块：
+  #   DEFAULT_PACKAGES       → dropbear / opkg
+  #   DEFAULT_PACKAGES.tweak → luci（元包）+ luci-app-opkg（「软件包」页）
+  # 而 luci 元包 LUCI_DEPENDS 写死 +luci-app-opkg，后者 DEPENDS +opkg：
+  # 只要留着 luci 元包，opkg 就一定会被依赖拉回来。因此三件一起处理：
+  #   1) 摘 DEFAULT_PACKAGES 的 dropbear / opkg
+  #   2) 摘 DEFAULT_PACKAGES.tweak 的 luci / luci-app-opkg
+  #   3) config 里改选 luci-light（= luci-base + firewall + mod-admin-full +
+  #      theme-bootstrap + proto-ppp + uhttpd ...，不依赖 opkg / luci-app-opkg）
+  # ⚠️ luci-lib-ipkg 必须留着：luci-app-ssr-plus 的 subscribe.lua 开头
+  #    `require "luci.model.ipkg"`，删了订阅功能直接报错；它只依赖 luci-base，
+  #    不会把 opkg 拉回来。
+  # 代价：无 SSH（只走 LuCI + 串口 failsafe）、无 opkg / 软件包页（运行期装不了包）。
+  DROP_OPKG_PY="../scripts/patch-drop-opkg.py"
+  if [ -f "$DROP_OPKG_PY" ]; then
+    echo "==> [22] 摘除 dropbear + opkg + luci 元包/luci-app-opkg（23.05 K2P，按用户要求全摘）"
+    DROP_DEFAULT_PKGS="opkg dropbear luci luci-app-opkg" python3 "$DROP_OPKG_PY" include/target.mk \
+      || { echo "  !! 错误：默认包摘除失败"; exit 1; }
+  else
+    echo "  !! 警告：缺少 $DROP_OPKG_PY，opkg/dropbear/luci 将保留（多占约 180 KiB）"
+  fi
 else
-  echo "==> [22] 非 ezviz/WR1200JS 机型（TARGET_CONFIG='${TARGET_CONFIG:-}'），保留 opkg/dropbear"
+  echo "==> [22] 非 ezviz/WR1200JS/23.05-K2P 机型（TARGET_CONFIG='${TARGET_CONFIG:-}'），保留 opkg/dropbear"
 fi
 
 # ===========================================================================
