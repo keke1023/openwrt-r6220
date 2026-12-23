@@ -1456,6 +1456,25 @@ elif [ "$IS_K2P_2305" = "1" ]; then
   else
     echo "  !! 警告：缺少 $DROP_OPKG_PY，opkg/dropbear/luci 将保留（多占约 180 KiB）"
   fi
+
+  # 3) default-settings / default-settings-chn 的 Makefile 里写死 `DEPENDS:=+luci`：
+  #    default-settings-chn 在 DEFAULT_PACKAGES.tweak 里，会经由
+  #    default-settings(+luci) → luci 元包 → luci-app-opkg → opkg 把三者全拉回来
+  #    （2026-12-23 首轮实测：target.mk 摘干净了，kconfig 解析后 opkg/luci/
+  #     luci-app-opkg 仍是 =y）。改成 +luci-base（luci-light 已含，不会带 opkg）。
+  DS_MK="package/emortal/default-settings/Makefile"
+  if [ -f "$DS_MK" ]; then
+    if grep -q 'DEPENDS:=+luci$' "$DS_MK"; then
+      sed -i 's|DEPENDS:=+luci$|DEPENDS:=+luci-base|' "$DS_MK"
+      echo "  default-settings Makefile: DEPENDS:=+luci → +luci-base（阻止把 luci 元包/opkg 拉回）"
+    fi
+    if grep -q 'DEPENDS:=+luci$' "$DS_MK"; then
+      echo "  !! 错误：$DS_MK 里仍有 DEPENDS:=+luci，会拉回 luci 元包 → opkg"
+      exit 1
+    fi
+  else
+    echo "  !! 警告：未找到 $DS_MK（default-settings-chn 可能仍会拉回 luci 元包）"
+  fi
 else
   echo "==> [22] 非 ezviz/WR1200JS/23.05-K2P 机型（TARGET_CONFIG='${TARGET_CONFIG:-}'），保留 opkg/dropbear"
 fi
