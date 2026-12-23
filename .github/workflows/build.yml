@@ -260,6 +260,20 @@ jobs:
           ls -la package/feeds/luci/luci-app-ssr-plus 2>/dev/null || echo "（无 feeds/luci 官方版软链，符合预期）"
           echo "==> 最终 menuconfig 识别到的 luci-app-ssr-plus 源目录："
           find package -type d -name luci-app-ssr-plus 2>/dev/null | head -5
+          echo "==> 订阅 flow 补丁自检（reality 节点必须能带出 flow=xtls-rprx-vision）："
+          SUBL="package/helloworld/luci-app-ssr-plus/root/usr/share/shadowsocksr/subscribe.lua"
+          if [ -f "$SUBL" ]; then
+            if grep -q 'result.tls_flow = .*result.reality == "1"' "$SUBL"; then
+              echo "!! 失败：subscribe.lua 仍在给 result.reality 赋值之前判断它 → reality 节点 flow 会被丢掉（xray 能起但全部超时）"
+              echo "   排查：scripts/diy-part1.sh 的 [B-1] 没命中？行内容变了就同步改锚点。"
+              exit 1
+            fi
+            grep -q 'params.security == "reality") and params.flow' "$SUBL" || { echo "!! 失败：subscribe.lua 未改用 params.security 判断 reality flow"; exit 1; }
+            grep -n 'tls_flow' "$SUBL" | head -2
+            echo "OK：subscribe.lua flow 判定正确（reality 走 params.security == \"reality\"）"
+          else
+            echo "（未找到 $SUBL，本机型未启用 ssr-plus，跳过）"
+          fi
 
       - name: 加载 ${{ matrix.config }}（源自 ${{ matrix.cfgdir }}）并生成默认配置
         run: |

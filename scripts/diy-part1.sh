@@ -429,6 +429,11 @@ fi
 #      从订阅链接进来。
 #      → 订阅入库前剔除，gen_config.lua 出口再剔一次。
 #
+#  [C] flow 丢失（reality）—— 188-6 的 subscribe.lua 在给 result.reality 赋值之前
+#      就判断 result.reality == "1"，永远为假 → reality 节点的 flow=xtls-rprx-vision
+#      被丢掉（服务端断开，表现为「xray 在跑却全站超时」）。修法：改用
+#      params.security == "reality"（187-2 原本就是这种写法，不受影响）。
+#
 # 为什么限定 PINNED（=16MB 小闪存=老 luci + xray v1.8.24）才打：master 线
 #   （190-3 + xray v26）里 raw 是合法传输名，把 raw 改回 tcp 等于主动降级新特性，
 #   反而有害。本补丁只服务「老 luci 撞上新订阅」这个组合。
@@ -453,13 +458,21 @@ if [ -n "${PINNED:-}" ]; then
     sed -i '/^local server = ucursor:get_all("shadowsocksr", server_section)/a if server.transport == "raw" then server.transport = "tcp" end' "$GEN_CFG"
 
   # [B-1] 订阅里 flow=none / 空串 不入库（两种写法：187-2 读 params.security，
-  #       188-6 读已判好的 result.tls/xtls/reality）
-  if ! grep -q 'params.flow ~= "none"' "$SUB_LUA"; then
-    if grep -q 'result.tls_flow = (result.tls == "1"' "$SUB_LUA"; then
-      sed -i 's|result.tls_flow = (result.tls == "1" or result.xtls == "1" or result.reality == "1") and params.flow or nil|result.tls_flow = (result.tls == "1" or result.xtls == "1" or result.reality == "1") and params.flow ~= "none" and params.flow ~= "" and params.flow or nil|' "$SUB_LUA"
-    else
-      sed -i 's|result.tls_flow = (params.security == "tls" or params.security == "reality") and params.flow or nil|result.tls_flow = ((params.security == "tls" or params.security == "reality") and params.flow ~= "none" and params.flow ~= "") and params.flow or nil|' "$SUB_LUA"
+  #       188-6 读已判好的 result.tls/xtls）
+  # ⚠️ 188-6 原版写的是 `result.reality == "1"`，但 reality 字段在**下一行**才赋值，
+  #   这里求值时永远是 nil → vless+reality 节点的 flow 被整条丢掉（subscribe 不存
+  #   tls_flow、gen_config 不写 flow）。现象：xray 进程照常启动、1234 在监听、日志
+  #   还有 "tunneling request"，但服务端因缺 vision 流立即断开，所有被代理流量超时。
+  #   → 统一改用 params.security == "reality"（与下一行 result.reality 的判定同源）。
+  #   2026-12-23 K2P 23.05 实测复现并验证修复（加 flow 后 google 204 / youtube 200）。
+  if grep -q 'result.tls_flow = (result.tls == "1"' "$SUB_LUA"; then
+    # 188-6：先把 reality 判定改对（旧版已打过 ~= "none" 的也能被这条命中，幂等）
+    sed -i 's|result.tls_flow = (result.tls == "1" or result.xtls == "1" or result.reality == "1") and params.flow|result.tls_flow = (result.tls == "1" or result.xtls == "1" or params.security == "reality") and params.flow|' "$SUB_LUA"
+    if ! grep -q 'params.flow ~= "none"' "$SUB_LUA"; then
+      sed -i 's|result.tls_flow = (result.tls == "1" or result.xtls == "1" or params.security == "reality") and params.flow or nil|result.tls_flow = (result.tls == "1" or result.xtls == "1" or params.security == "reality") and params.flow ~= "none" and params.flow ~= "" and params.flow or nil|' "$SUB_LUA"
     fi
+  elif ! grep -q 'params.flow ~= "none"' "$SUB_LUA"; then
+    sed -i 's|result.tls_flow = (params.security == "tls" or params.security == "reality") and params.flow or nil|result.tls_flow = ((params.security == "tls" or params.security == "reality") and params.flow ~= "none" and params.flow ~= "") and params.flow or nil|' "$SUB_LUA"
   fi
 
   # [B-2] gen_config 出口再剔一次（187-2 只有 tls/reality 两项，188-6 多一个 xtls）
@@ -478,6 +491,10 @@ if [ -n "${PINNED:-}" ]; then
   grep -q 'result.transport = (params.type == "raw")' "$SUB_LUA" || { echo "!! [A-1] subscribe raw→tcp 未生效"; PATCH_FAIL=1; }
   grep -q 'server.transport == "raw" then server.transport = "tcp"' "$GEN_CFG" || { echo "!! [A-2] gen_config raw 归一未生效"; PATCH_FAIL=1; }
   grep -q 'params.flow ~= "none"' "$SUB_LUA" || { echo "!! [B-1] 订阅 flow=none 未剔除"; PATCH_FAIL=1; }
+  if grep -q 'result.tls_flow = .*result.reality == "1"' "$SUB_LUA"; then
+    echo "!! [B-3] subscribe.lua 仍用未赋值的 result.reality 判 flow（reality 节点会丢 flow）"; PATCH_FAIL=1
+  fi
+  grep -q 'params.security == "reality") and params.flow' "$SUB_LUA" || { echo "!! [B-3] reality flow 判定未改用 params.security"; PATCH_FAIL=1; }
   grep -q 'server.tls_flow ~= "none"' "$GEN_CFG" || { echo "!! [B-2] 出口 flow=none 未剔除"; PATCH_FAIL=1; }
   if [ "$PATCH_FAIL" = "1" ]; then
     echo "!! 错误：订阅兼容补丁未全部落地，中止 —— 否则会编出「一导入订阅全网就断」的固件"
